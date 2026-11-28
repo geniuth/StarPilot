@@ -186,6 +186,18 @@ def lead_kind(starpilot_car_state, lead) -> int:
   return kind if abs(stock_d - lead["d"]) <= max(LEAD_KIND_MATCH_M, LEAD_KIND_MATCH_RATIO * lead["d"]) else 0
 
 
+# Ego lane marking kind (StarPilotCarState.laneLineLeft/RightType, VW MEB MEB_Camera_01) -> the app's
+# laneL/laneR code: color*10 + kind, kind 0 dashed / 1 solid, color 10 white / 20 yellow.
+# The camera does not report the color (the bit that looked like "yellow" also lights on plain road
+# edges), so lines are white, except the double line: in Korea a double solid line is the center
+# line and always yellow. Anything else stays -1 (unknown, the app draws a plain white line).
+LANE_LINE_CODES = {1: 11, 2: 10, 8: 21}
+
+
+def lane_line_code(kind) -> int:
+  return LANE_LINE_CODES.get(int(_finite(kind, 0)), -1)
+
+
 def build_packet(sm, now=None):
   now = time.monotonic() if now is None else now
   car = sm["carState"]
@@ -211,6 +223,7 @@ def build_packet(sm, now=None):
     if kind:
       lead["k"] = kind
   taken = [(v["d"], v["y"]) for v in (lead, lead2) if v]
+  sp_car = sm["starpilotCarState"] if "starpilotCarState" in sm.data else None
 
   packet = {
     "v": 6,
@@ -223,9 +236,8 @@ def build_packet(sm, now=None):
     "lead": lead,
     "lead2": lead2,
     "others": _others(sm["starpilotRadarState"], taken),
-    # Lane line type is not reported by StarPilot's carState; -1 = unknown.
-    "laneL": -1,
-    "laneR": -1,
+    "laneL": lane_line_code(_field(sp_car, "laneLineLeftType", 0)),
+    "laneR": lane_line_code(_field(sp_car, "laneLineRightType", 0)),
     "leftBsd": bool(_field(car, "leftBlindspot", False)),
     "rightBsd": bool(_field(car, "rightBlindspot", False)),
     "leftBlinker": bool(_field(car, "leftBlinker", False)),

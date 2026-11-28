@@ -115,6 +115,23 @@ def test_read_config_defaults_and_overrides(tmp_path):
   assert navdy_hud.read_config(str(path))["enabled"] is True
 
 
+def test_lane_line_kind_from_front_camera():
+  sm = _sm()
+  sm.data["starpilotCarState"] = NS(leadObjectType=0, leadObjectDistance=0.0, laneLineLeftType=8, laneLineRightType=2)
+  packet = navdy_hud.build_packet(sm, now=100.0)
+  assert packet["laneL"] == 21   # double line = yellow center line, solid
+  assert packet["laneR"] == 10   # white dashed
+  assert bt_link.slim_packet(packet)["laneL"] == 21
+  sm.data["starpilotCarState"] = NS(leadObjectType=0, leadObjectDistance=0.0, laneLineLeftType=1, laneLineRightType=6)
+  packet = navdy_hud.build_packet(sm, now=100.0)
+  assert packet["laneL"] == 11 and packet["laneR"] == -1   # white solid / unidentified kind
+
+
+def test_lane_line_unknown_without_camera_data():
+  packet = navdy_hud.build_packet(_sm(), now=100.0)
+  assert packet["laneL"] == -1 and packet["laneR"] == -1
+
+
 def _with_stock_lead(kind, distance):
   sm = _sm()
   sm.data["starpilotCarState"] = NS(leadObjectType=kind, leadObjectDistance=distance)

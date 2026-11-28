@@ -392,6 +392,8 @@ BO_ 339 MSG_HYB_30: 8 Gateway
 
 BO_ 387 MEB_Camera_01: 64 XXX
  SG_ Lane_Center_Offset : 256|12@1+ (0.001,-2.5) [0|255] "Unit_Meter" XXX
+ SG_ Lane_Left_Type : 315|5@1+ (1,0) [0|31] "" XXX
+ SG_ Lane_Right_Type : 379|5@1+ (1,0) [0|31] "" XXX
 
 BO_ 420 EA_01: 8 Gateway
  SG_ CHECKSUM : 0|8@1+ (1,0) [0|255] "" Vector__XXX

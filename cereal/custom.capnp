@@ -114,6 +114,11 @@ struct StarPilotCarState @0xf35cc4560bbf6ec2 {
   # 0 = none/unknown, 2 = truck, 3 = car, 4 = motorcycle, 5 = bicycle. Platforms without it leave 0.
   leadObjectType @31 :UInt8;
   leadObjectDistance @32 :Float32;  # m, the distance the stock ACC reports for that object
+  # Ego lane marking kind from the stock front camera (VW MEB: MEB_Camera_01, reverse-engineered
+  # against dashcam video). 0 = none/unknown, 1 = solid, 2 = dashed, 8 = double (center line).
+  # Other values were seen (5/6 mostly on road edges) but are not identified. Platforms without it leave 0.
+  laneLineLeftType @33 :UInt8;
+  laneLineRightType @34 :UInt8;
 }
 
 struct StarPilotDeviceState @0xda96579883444c35 {

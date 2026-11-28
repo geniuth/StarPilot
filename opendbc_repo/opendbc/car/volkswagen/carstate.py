@@ -270,6 +270,11 @@ class CarState(CarStateBase):
       fp_ret.leadObjectType = int(acc_hud["Lead_Type"])
       fp_ret.leadObjectDistance = float(acc_hud["Lead_Distance"])
 
+    # Ego lane marking kind from the front camera (MEB_Camera_01, camera side). Display only.
+    lane_cam = cam_cp.vl["MEB_Camera_01"]
+    fp_ret.laneLineLeftType = int(lane_cam["Lane_Left_Type"])
+    fp_ret.laneLineRightType = int(lane_cam["Lane_Right_Type"])
+
     self.frame += 1
     return ret, fp_ret
 
@@ -507,6 +512,10 @@ class CarState(CarStateBase):
     # longitudinal (pcmCruise) it is already read for the cruise speed and keeps its normal checks.
     if not CP.pcmCruise:
       (cam_messages if CP.networkLocation == NetworkLocation.gateway else pt_messages).append(("ACC_19", 0))
+
+    # Front camera lane data (0x183, CAN FD, camera side), read only for the ego lane marking kind
+    # shown on the HUD. Frequency 0 = optional: never affects canValid (no counter/checksum decoded).
+    cam_messages.append(("MEB_Camera_01", 0))
 
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CanBus(CP).pt),
