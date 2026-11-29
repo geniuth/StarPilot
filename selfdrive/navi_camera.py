@@ -76,6 +76,34 @@ class RearCameraMotion:
       return 0, False
 
 
+def nda_cluster_limits(navi) -> tuple[int, int]:
+  """(enforcement_kph, road_limit_kph) to show on the car's own cluster, 0 = nothing.
+
+  enforcement: the speed camera ahead, else the section-enforcement limit while inside one, using the
+  same plausibility window as SpeedLimiter (40-120 km/h on highways, 20-100 elsewhere, 10+ for type 22).
+  """
+  def num(name):
+    try:
+      value = float(getattr(navi, name, 0) or 0)
+    except (TypeError, ValueError):
+      return 0.0
+    return value if math.isfinite(value) else 0.0
+
+  highway = bool(getattr(navi, "isHighway", False))
+  lo, hi = (40, 120) if highway else (20, 100)
+  if int(num("camType")) == 22:
+    lo = 10
+  enforcement = 0
+  cam, cam_dist = num("camLimitSpeed"), num("camLimitSpeedLeftDist")
+  section, section_dist = num("sectionLimitSpeed"), num("sectionLeftDist")
+  if cam_dist > 0 and lo <= cam <= hi:
+    enforcement = int(cam)
+  elif section_dist > 0 and lo <= section <= hi:
+    enforcement = int(section)
+  road = int(num("roadLimitSpeed"))
+  return enforcement, road if 0 < road <= 200 else 0
+
+
 def _clamp_int16(value):
   try:
     value = float(value)

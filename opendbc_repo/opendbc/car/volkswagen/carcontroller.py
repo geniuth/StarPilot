@@ -5,6 +5,7 @@ from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.volkswagen import mebcan, mlbcan, mqbcan, pqcan
+from opendbc.car.volkswagen.nda_cluster import NdaClusterDisplay
 from opendbc.car.volkswagen.values import CanBus, CarControllerParams, VolkswagenFlags
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
@@ -21,6 +22,7 @@ class CarController(CarControllerBase):
 
     if CP.flags & VolkswagenFlags.MEB:
       self.meb_long_state = mebcan.MebLongStateMachine(self.CP, self.CCP)
+      self.nda_cluster = NdaClusterDisplay()
 
     if CP.flags & VolkswagenFlags.PQ:
       self.CCS = pqcan
@@ -165,9 +167,13 @@ class CarController(CarControllerBase):
         fcw_alert = hud_control.visualAlert == VisualAlert.fcw
         show_distance_bars = self.frame - self.distance_bar_frame < 400
         lead_distance = 8 if hud_control.leadVisible and self.frame * DT_CTRL > 1.0 else 0
+        acc_event, speed_limit_kph, status_icon = self.nda_cluster.update(
+          getattr(CS, "nda_enforcement_kph", 0), getattr(CS, "nda_road_limit_kph", 0),
+          self.meb_long_state.acc_status in (mebcan.ACC_HUD_ACTIVE, mebcan.ACC_HUD_OVERRIDE), hud_control.leadVisible)
         can_sends.append(mebcan.create_acc_hud_control(self.packer_pt, self.CAN.pt, self.meb_long_state.acc_status,
                                                        hud_control.setSpeed * CV.MS_TO_KPH, hud_control.leadVisible,
-                                                       hud_control.leadDistanceBars, show_distance_bars, lead_distance, fcw_alert))
+                                                       hud_control.leadDistanceBars, show_distance_bars, lead_distance, fcw_alert,
+                                                       acc_event, speed_limit_kph, status_icon))
       else:
         lead_distance = 0
         if hud_control.leadVisible and self.frame * DT_CTRL > 1.0:  # Don't display lead until we know the scaling factor

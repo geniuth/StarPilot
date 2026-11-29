@@ -220,10 +220,34 @@ def create_acc_accel_control(packer, bus, CCP, acc_type, acc_enabled, accel, acc
   return commands
 
 
-def create_acc_hud_control(packer, bus, acc_status, set_speed, lead_visible, distance_bars, show_distance_bars, distance, fcw_alert):
+# ACC_Tempolimit sign codes (vw_meb DBC value table), ascending km/h.
+ACC_TEMPOLIMIT_KPH = (
+  (1, 5), (2, 7), (3, 10), (4, 15), (5, 20), (6, 25), (7, 30), (8, 35), (9, 40), (10, 45), (11, 50),
+  (12, 55), (13, 60), (14, 65), (15, 70), (16, 75), (17, 80), (18, 85), (19, 90), (20, 95), (21, 100),
+  (22, 110), (23, 120), (24, 130), (25, 140), (26, 150), (27, 160), (28, 200), (30, 250),
+)
+
+
+def acc_tempolimit_code(limit_kph):
+  """Largest sign not above limit_kph; 0 = no sign."""
+  code = 0
+  for value, kph in ACC_TEMPOLIMIT_KPH:
+    if limit_kph >= kph:
+      code = value
+    else:
+      break
+  return code
+
+
+def create_acc_hud_control(packer, bus, acc_status, set_speed, lead_visible, distance_bars, show_distance_bars, distance, fcw_alert,
+                           acc_event=0, speed_limit_kph=0, status_icon=0):
+  """acc_event / speed_limit_kph / status_icon: cluster navigation display (verified on an ID.4 MK1 in carrot):
+  ACC_Events 4 = limit sign + "ahead", 5 = limit sign + "recognized"; Lead_Brightness 4 = small km/h badge."""
+  active = acc_status in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE)
   values = {
     "ACC_Status_ACC":                acc_status,
-    "ACC_Tempolimit":                0,
+    "ACC_Tempolimit":                acc_tempolimit_code(speed_limit_kph) if active else 0,
+    "ACC_Events":                    acc_event if active else 0,
     "ACC_Wunschgeschw_02":           set_speed if set_speed < 250 else 327.36,
     "ACC_Gesetzte_Zeitluecke":       distance_bars, # 5 distance bars available (3 are used by OP)
     "ACC_Display_Prio":              0 if fcw_alert and acc_status in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 1, # probably keeping warning in front
@@ -239,7 +263,8 @@ def create_acc_hud_control(packer, bus, acc_status, set_speed, lead_visible, dis
     "ACC_Enabled":                   1 if acc_status in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 0,
     "ACC_Standby_Override":          1 if acc_status != ACC_HUD_ACTIVE else 0,
     "Street_Color":                  1 if acc_status in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 0, # light grey (1) or dark (0) street
-    "Lead_Brightness":               3 if acc_status == ACC_HUD_ACTIVE else 0, # object shows in color
+    "Lead_Brightness":               status_icon if active and status_icon > 0 else
+                                     (3 if acc_status == ACC_HUD_ACTIVE else 0), # object shows in color, or a status icon
     # TODO: a nice speed dependent bar distance
     "Zeitluecke_1":                  0, # desired distance to lead object for distance bar 1
     "Zeitluecke_2":                  0, # desired distance to lead object for distance bar 2

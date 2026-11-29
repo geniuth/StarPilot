@@ -28,6 +28,7 @@ from openpilot.selfdrive.car.cruise import (
 )
 from openpilot.selfdrive.car.redneck_cruise import RedneckCruise, select_redneck_target_speed
 from openpilot.selfdrive.car.car_specific import MockCarState
+from openpilot.selfdrive.navi_camera import nda_cluster_limits
 
 from openpilot.starpilot.common.favorite_slots import (
   FAVORITE_ACTION_ACCEL_COUNTER,
@@ -101,7 +102,9 @@ class Car:
 
   def __init__(self, CI=None, RI=None) -> None:
     self.can_sock = messaging.sub_sock('can', timeout=20)
-    self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents', 'radarState', 'longitudinalPlan'])
+    # naviData only exists while a phone NDA app is connected; it is display-only input for the car's cluster.
+    self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents', 'radarState', 'longitudinalPlan', 'naviData'],
+                                  ignore_alive=['naviData'], ignore_avg_freq=['naviData'], ignore_valid=['naviData'])
     self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'liveTracks', 'starpilotCarControl'])
     self.gps_pm = None
 
@@ -283,6 +286,18 @@ class Car:
     if virtual_events:
       CS.buttonEvents = list(CS.buttonEvents) + virtual_events
 
+  def _update_nda_cluster_limits(self) -> None:
+    """Speed camera / road limit from the phone NDA app for ports that draw them on the car's cluster."""
+    enforcement_kph = road_limit_kph = 0
+    try:
+      navi_frame = self.sm.recv_frame.get('naviData', 0)
+      if navi_frame > 0 and (self.sm.frame - navi_frame) * DT_CTRL < 2.0:
+        enforcement_kph, road_limit_kph = nda_cluster_limits(self.sm['naviData'])
+    except Exception:
+      cloudlog.exception("card: NDA cluster limits failed")
+    self.CI.CS.nda_enforcement_kph = enforcement_kph
+    self.CI.CS.nda_road_limit_kph = road_limit_kph
+
   def state_update(self) -> tuple[car.CarState, structs.RadarDataT | None]:
     """carState update loop, driven by can"""
 
@@ -299,6 +314,7 @@ class Car:
     RD: structs.RadarDataT | None = self.RI.update(can_list)
 
     self.sm.update(0)
+    self._update_nda_cluster_limits()
 
     can_rcv_valid = len(can_strs) > 0
 

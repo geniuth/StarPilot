@@ -274,3 +274,27 @@ def test_starpilot_car_state_lead_object_fields_round_trip():
   msg.leadObjectDistance = 23.4
   with custom.StarPilotCarState.from_bytes(msg.to_bytes()) as decoded:
     assert decoded.leadObjectType == 4 and abs(decoded.leadObjectDistance - 23.4) < 1e-3
+
+
+class TestNdaClusterLimits:
+  def _navi(self, **kw):
+    base = dict(isHighway=False, camType=1, camLimitSpeed=0, camLimitSpeedLeftDist=0,
+                sectionLimitSpeed=0, sectionLeftDist=0, roadLimitSpeed=0)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+  def test_camera_then_section_then_nothing(self):
+    from openpilot.selfdrive.navi_camera import nda_cluster_limits
+    assert nda_cluster_limits(self._navi(camLimitSpeed=60, camLimitSpeedLeftDist=300, roadLimitSpeed=80)) == (60, 80)
+    assert nda_cluster_limits(self._navi(sectionLimitSpeed=100, sectionLeftDist=2000)) == (100, 0)
+    assert nda_cluster_limits(self._navi(roadLimitSpeed=50)) == (0, 50)
+    assert nda_cluster_limits(self._navi()) == (0, 0)
+
+  def test_implausible_values_are_dropped(self):
+    from openpilot.selfdrive.navi_camera import nda_cluster_limits
+    assert nda_cluster_limits(self._navi(camLimitSpeed=110, camLimitSpeedLeftDist=300))[0] == 0     # >100 off highway
+    assert nda_cluster_limits(self._navi(isHighway=True, camLimitSpeed=110, camLimitSpeedLeftDist=300))[0] == 110
+    assert nda_cluster_limits(self._navi(camType=22, camLimitSpeed=10, camLimitSpeedLeftDist=40))[0] == 10
+    assert nda_cluster_limits(self._navi(camLimitSpeed=60, camLimitSpeedLeftDist=0))[0] == 0        # already passed
+    assert nda_cluster_limits(self._navi(roadLimitSpeed=999))[1] == 0
+    assert nda_cluster_limits(self._navi(camLimitSpeed=float("nan"), camLimitSpeedLeftDist=300)) == (0, 0)
