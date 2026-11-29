@@ -14,7 +14,9 @@ Endpoints (same shapes the app already parses):
 
 Live view: the app's WebSocket is bridged to the local live server (raw TCP, wayon_live_stream).
 Push: door lock changes and "parked and unlocked for N minutes" go straight to FCM HTTP v1 when a
-Firebase service account file is present (/data/wayon_local/fcm-service-account.json).
+Firebase service account file is present (/data/wayon_local/fcm-service-account.json). A silent
+"wayon_parked_state" push also hands the phone the parked car's state (switch-off, lock/charging
+changes, every 30 min if changed), so the app can show it while the comma is off.
 
 Everything is stored under /data/wayon_local.
 """
@@ -47,6 +49,19 @@ CAPTURE_DIR_LIMIT_BYTES = 2 * 1024 ** 3
 DEFAULT_PARKING_UNLOCK_DELAY_S = 180
 PARKING_CHECK_S = 15.0
 FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
+PARKED_SNAPSHOT_PERIOD_S = 1800.0
+SNAPSHOT_MAX_BYTES = 3600
+# raw_json.vehicle keys the app reads; charge_months (the monthly ledger) grows and stays out.
+SNAPSHOT_VEHICLE_KEYS = frozenset({
+  "soc_percent", "battery_wh", "capacity_wh", "range_km", "range_kpl", "efficiency_kpl", "efficiency_trips",
+  "charging", "charge_kind", "charge_power_w", "charge_eta_80_min", "charge_eta_100_min", "charge_eta_base",
+  "hv_voltage", "battery_current_a", "aux_voltage", "outside_temp_c", "odometer_km", "measured_at", "stale",
+  "door_locked", "door_locked_inside", "door_locked_outside", "door_safe", "doors_open", "door_seen_at",
+  "door_changed_at",
+})
+SNAPSHOT_CORE_KEYS = frozenset({"soc_percent", "range_km", "charging", "aux_voltage", "odometer_km", "door_locked",
+                                "doors_open"})
+SNAPSHOT_MINIMAL_KEYS = frozenset({"soc_percent", "range_km", "charging", "aux_voltage", "door_locked"})
 DEVICE_PATHS = ("/api/telemetry", "/api/live-capture", "/api/live-capture-part", "/api/live-capture-commit")
 
 
@@ -143,6 +158,34 @@ def state_record(payload: dict, previous: dict | None) -> dict:
   }
 
 
+def parked_signature(state: dict) -> tuple:
+  """What the app shows for a parked car; a periodic snapshot is only sent when this changes."""
+  vehicle = (state.get("raw_json") or {}).get("vehicle") or {}
+  soc = _num(vehicle.get("soc_percent"))
+  lat, lon = _num(state.get("latitude")), _num(state.get("longitude"))
+  return (round(soc) if soc is not None else None, vehicle.get("range_km"), vehicle.get("charging"),
+          vehicle.get("door_locked"), tuple(vehicle.get("doors_open") or ()),
+          round(lat, 4) if lat is not None else None, round(lon, 4) if lon is not None else None)
+
+
+def parked_snapshot_message(state: dict, vehicle_lock: dict, reason: str) -> dict:
+  """FCM data message: the /api/state shape, trimmed to what the app reads, as JSON strings (FCM limit 4 KB)."""
+  raw = state.get("raw_json") or {}
+  vehicle = {k: v for k, v in (raw.get("vehicle") or {}).items() if k in SNAPSHOT_VEHICLE_KEYS and v is not None}
+  gps = {k: v for k, v in (raw.get("gps") or {}).items() if k in ("latitude", "longitude", "timestampMillis", "accuracyM")}
+  snapshot = {k: state.get(k) for k in ("updated_at", "onroad", "voltage_v", "latitude", "longitude", "speed_mps")}
+  snapshot["raw_json"] = {"updatedAt": raw.get("updatedAt"), "onroad": raw.get("onroad"), "gps": gps, "vehicle": vehicle}
+  message = {"type": "wayon_parked_state", "reason": reason,
+             "state": json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")),
+             "vehicleLock": json.dumps(vehicle_lock, separators=(",", ":"))}
+  for keys in (SNAPSHOT_CORE_KEYS, SNAPSHOT_MINIMAL_KEYS):
+    if sum(len(k) + len(v) for k, v in message.items()) <= SNAPSHOT_MAX_BYTES:
+      break
+    snapshot["raw_json"]["vehicle"] = {k: v for k, v in vehicle.items() if k in keys}
+    message["state"] = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+  return message
+
+
 class FcmSender:
   """FCM HTTP v1 with a Firebase service account. Missing account file = push disabled."""
 
@@ -229,6 +272,9 @@ class LocalCloud:
     self.tickets: dict[str, float] = {}
     self.push = push or FcmSender(root / "fcm-service-account.json", root / "push_tokens.json")
     self.parking_alerted_event = self.lock.get("parkingAlertedEventId")
+    self.snapshot_sent_mono: float | None = None
+    self.snapshot_signature = None
+    self.snapshot_charging = None
 
   # ----- config / auth -----
 
@@ -307,7 +353,9 @@ class LocalCloud:
   # ----- app reads -----
 
   def vehicle_lock(self) -> dict:
-    return {"locked": self.lock.get("locked"), "occurredAt": self.lock.get("occurredAt")}
+    locked = self.lock.get("locked")
+    # The app's lock button only trusts the value when "known" is true (the Worker always sent it).
+    return {"known": isinstance(locked, bool), "locked": locked, "occurredAt": self.lock.get("occurredAt")}
 
   def trip_list(self, limit: int) -> list[dict]:
     trips = sorted(self.trips.values(), key=lambda t: _iso_to_epoch(t.get("started_at")) or 0, reverse=True)
@@ -333,6 +381,38 @@ class LocalCloud:
   def take_ticket(self, ticket: str) -> bool:
     expiry = self.tickets.pop(ticket, 0.0)
     return expiry > time.monotonic()
+
+  # ----- parked snapshot push -----
+
+  def parked_snapshot_due(self, prev_onroad, lock_event: dict | None, now: float | None = None) -> dict | None:
+    """After a telemetry sample: the push that lets the phone keep the parked car's state while the comma is off.
+
+    Sent when the car is switched off, when the lock or charging state changes while parked, and every
+    PARKED_SNAPSHOT_PERIOD_S while parked if anything the app shows changed. Nothing is stored off the car:
+    FCM only carries the message to the phone, which keeps it.
+    """
+    now = time.monotonic() if now is None else now
+    state = self.state or {}
+    if state.get("onroad"):
+      return None
+    vehicle = (state.get("raw_json") or {}).get("vehicle") or {}
+    charging = vehicle.get("charging")
+    signature = parked_signature(state)
+    if prev_onroad:
+      reason = "parked"
+    elif lock_event:
+      reason = "lock"
+    elif self.snapshot_sent_mono is not None and bool(charging) != bool(self.snapshot_charging):
+      reason = "charging"
+    elif signature != self.snapshot_signature and \
+        (self.snapshot_sent_mono is None or now - self.snapshot_sent_mono >= PARKED_SNAPSHOT_PERIOD_S):
+      reason = "periodic"
+    else:
+      return None
+    self.snapshot_sent_mono = now
+    self.snapshot_signature = signature
+    self.snapshot_charging = charging
+    return parked_snapshot_message(state, self.vehicle_lock(), reason)
 
   # ----- parking alert -----
 
@@ -399,10 +479,15 @@ def create_app(cloud: LocalCloud) -> web.Application:
     payload = await request.json()
     if not isinstance(payload, dict):
       raise web.HTTPBadRequest()
+    prev_onroad = (cloud.state or {}).get("onroad")
     event = cloud.put_telemetry(payload)
     if event:
       push_async({"type": "wayon_door_lock", "locked": "true" if event["locked"] else "false",
                   "vehicleEventId": event["eventId"]})
+    if cloud.push.configured:
+      snapshot = cloud.parked_snapshot_due(prev_onroad, event)
+      if snapshot:
+        push_async(snapshot)
     return web.json_response({"ok": True})
 
   async def trips(request):

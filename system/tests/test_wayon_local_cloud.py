@@ -96,10 +96,64 @@ def test_lock_change_pushes_and_first_observation_does_not(cloud):
                       headers=auth(DEVICE_TOKEN))
     await asyncio.sleep(0.05)
     lock = (await (await client.get("/api/state", headers=auth(cloud.config["view_token"]))).json())["vehicleLock"]
-    assert lock == {"locked": False, "occurredAt": "2026-11-27T01:05:00Z"}
+    assert lock == {"known": True, "locked": False, "occurredAt": "2026-11-27T01:05:00Z"}
   run(cloud, scenario)
-  assert [m["type"] for m in cloud.push.sent] == ["wayon_door_lock"]
-  assert cloud.push.sent[0]["locked"] == "false" and cloud.push.sent[0]["vehicleEventId"]
+  lock_pushes = [m for m in cloud.push.sent if m["type"] == "wayon_door_lock"]
+  assert len(lock_pushes) == 1
+  assert lock_pushes[0]["locked"] == "false" and lock_pushes[0]["vehicleEventId"]
+
+
+def test_lock_unknown_before_any_observation(cloud):
+  assert cloud.vehicle_lock() == {"known": False, "locked": None, "occurredAt": None}
+
+
+def _snapshot(cloud, payload, now):
+  prev = (cloud.state or {}).get("onroad")
+  event = cloud.put_telemetry(payload, now=now)
+  return cloud.parked_snapshot_due(prev, event, now=now)
+
+
+def test_parked_snapshot_on_switch_off_lock_charging_and_period(cloud):
+  assert _snapshot(cloud, telemetry(onroad=1, soc_percent=70.0), 0.0) is None          # driving: never
+  msg = _snapshot(cloud, telemetry(onroad=0, soc_percent=70.0, range_km=300, locked=False,
+                                   charge_months={"2026-11": {"slow_kwh": 1}}), 10.0)
+  assert msg["type"] == "wayon_parked_state" and msg["reason"] == "parked"
+  state = json.loads(msg["state"])
+  assert state["onroad"] == 0 and (state["latitude"], state["longitude"]) == (37.5, 127.0)
+  vehicle = state["raw_json"]["vehicle"]
+  assert vehicle["soc_percent"] == 70.0 and vehicle["range_km"] == 300 and "charge_months" not in vehicle
+  assert all(isinstance(v, str) for v in msg.values())                                   # FCM data is strings
+  assert _snapshot(cloud, telemetry(onroad=0, soc_percent=70.0, range_km=300, locked=False), 20.0) is None
+
+  msg = _snapshot(cloud, telemetry(onroad=0, soc_percent=70.0, range_km=300, locked=True), 30.0)
+  assert msg["reason"] == "lock" and json.loads(msg["vehicleLock"])["locked"] is True
+
+  msg = _snapshot(cloud, telemetry(onroad=0, soc_percent=70.0, range_km=300, locked=True, charging=True), 40.0)
+  assert msg["reason"] == "charging"
+
+  # Changed but too soon: wait for the period. Unchanged after the period: nothing.
+  changed = telemetry(onroad=0, soc_percent=75.0, range_km=320, locked=True, charging=True)
+  assert _snapshot(cloud, changed, 100.0) is None
+  assert _snapshot(cloud, changed, 40.0 + wlc.PARKED_SNAPSHOT_PERIOD_S)["reason"] == "periodic"
+  assert _snapshot(cloud, changed, 40.0 + 3 * wlc.PARKED_SNAPSHOT_PERIOD_S) is None
+
+
+def test_parked_snapshot_stays_under_fcm_limit():
+  state = wlc.state_record(telemetry(onroad=0, soc_percent=70.0, doors_open=["front_left"] * 300,
+                                     door_seen_at="2026-11-27T01:00:00Z"), None)
+  msg = wlc.parked_snapshot_message(state, {"known": True, "locked": True, "occurredAt": None}, "parked")
+  assert sum(len(k) + len(v) for k, v in msg.items()) < 4096
+  assert json.loads(msg["state"])["raw_json"]["vehicle"]["soc_percent"] == 70.0
+
+
+def test_parked_snapshot_is_pushed_from_telemetry_endpoint(cloud):
+  async def scenario(client):
+    await client.post("/api/telemetry", json=telemetry(onroad=1), headers=auth(DEVICE_TOKEN))
+    await client.post("/api/telemetry", json=telemetry(onroad=0, soc_percent=55.5), headers=auth(DEVICE_TOKEN))
+    await asyncio.sleep(0.05)
+  run(cloud, scenario)
+  parked = [m for m in cloud.push.sent if m["type"] == "wayon_parked_state"]
+  assert [m["reason"] for m in parked] == ["parked"]
 
 
 def test_parking_unlock_alert_once_per_unlock(cloud):

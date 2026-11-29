@@ -680,6 +680,7 @@ def main() -> None:
                "door_changed_at", "door_seen_at")
   door_state = {k: last.get(k) for k in door_keys}
   door_pending = False
+  park_pending = False    # 시동을 끈 직후 한 번은 10분 주기를 기다리지 않고 올린다(앱이 주차 상태를 받아 둔다)
 
   print("Wayon telemetry: started", flush=True)
 
@@ -705,6 +706,7 @@ def main() -> None:
         trip.start()
       else:
         trip.finish(config, device_id)
+        park_pending = True
     onroad_prev = onroad
 
     if onroad and trip.active:
@@ -737,7 +739,7 @@ def main() -> None:
     )
     # 부팅 직후엔 monotonic이 작아 'now - 0 < interval'이 참이 되어 첫 업로드가
     # 최대 10분 지연되던 문제가 있었다. 첫 회는 무조건 올린다.
-    if last_upload_at is not None and now - last_upload_at < interval and not battery_moved and not door_due:
+    if last_upload_at is not None and now - last_upload_at < interval and not battery_moved and not door_due         and not (park_pending and not onroad):
       continue
 
     # 배터리/오도미터/외기온·용량은 CAN에서 직접 샘플링 (업로드 직전에만).
@@ -888,6 +890,8 @@ def main() -> None:
     if post_state(config, payload, timeout=(10, 30) if full else LIGHT_POST_TIMEOUT):
       last_upload_at = now
       door_pending = False
+      if not onroad:
+        park_pending = False
       last["updated_at"] = payload["updatedAt"]
       # 가벼운 업로드(주행 중 3초)마다 파일을 쓰거나 로그를 남기지 않는다
       if not full:
