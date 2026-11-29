@@ -6,7 +6,7 @@ actually draws are sent (bt_link.KEEP_KEYS); the wire format matches the carrot 
 (geniuth/openpilot feature/nmirror-bridge selfdrive/eon_cluster/remote_hud.py) so the same APK works.
 
 Data sources here are StarPilot's own: carState, selfdriveState, modelV2, radarState,
-starpilotRadarState (adjacent leads), starpilotPlan (speed limit, curve and final target speed)
+starpilotRadarState (adjacent leads and every radar track), starpilotPlan (speed limit, curve and final target speed)
 and naviData (NDA cameras, section enforcement, traffic signal).
 
 Pairing: the Navdy must be bonded with the comma first (StarPilot Bluetooth settings), and the
@@ -122,10 +122,18 @@ def _vehicle(lead):
 
 
 def _others(starpilot_radar, taken, limit=8):
-  """Adjacent-lane leads. One car can show up as several radar points, so merge within a car's size."""
+  """Every other vehicle the radar is tracking, nearest first.
+
+  leadLeft/leadRight are one moving car per side and stay empty unless the adjacent-lead toggles are
+  on, so they alone drew a single car. starpilotRadarState.tracks lists every track. One car can show
+  up as several radar points or in both lists, so anything within a car's size (4.5 m x 1.4 m) of one
+  already taken is the same car.
+  """
+  candidates = [_field(starpilot_radar, name, None) for name in ("leadLeft", "leadRight")]
+  candidates.extend(list(_field(starpilot_radar, "tracks", []) or []))
   found = []
-  for name in ("leadLeft", "leadRight"):
-    vehicle = _vehicle(_field(starpilot_radar, name, None))
+  for candidate in candidates:
+    vehicle = _vehicle(candidate)
     if vehicle is None:
       continue
     if any(abs(vehicle["d"] - d) < 4.5 and abs(vehicle["y"] - y) < 1.4 for d, y in taken):

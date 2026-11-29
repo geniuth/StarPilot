@@ -191,3 +191,24 @@ class TestLeads:
     failures = [not state.valid for state in states]
 
     assert len(states) == 0 or all(failures)
+
+
+def test_display_tracks_list_every_track_ahead_nearest_first():
+  from openpilot.selfdrive.controls.radard import DISPLAY_TRACKS_MAX, KalmanParams, Track, get_display_tracks
+
+  kp = KalmanParams(DT_MDL)
+  tracks = {}
+  # (dRel, yRel, vRel): stopped and moving, any lane, plus one behind us and one far off to the side
+  for i, (d, y, v) in enumerate([(40.0, -3.5, 0.0), (12.0, 3.6, -1.0), (25.0, 0.1, 0.5), (-2.0, 3.5, 0.0), (30.0, 20.0, 0.0)]):
+    tracks[i] = Track(i, 20.0 + v, kp)
+    tracks[i].update(d, y, v, 20.0 + v, True)
+
+  shown = get_display_tracks(tracks)
+  assert [(t["dRel"], t["yRel"]) for t in shown] == [(12.0, 3.6), (25.0, 0.1), (40.0, -3.5)]
+  assert all(t["status"] and t["radar"] for t in shown)
+
+  many = {i: Track(i, 20.0, kp) for i in range(DISPLAY_TRACKS_MAX + 5)}
+  for i, t in many.items():
+    t.update(100.0 - i, 0.0, 0.0, 20.0, True)
+  shown = get_display_tracks(many)
+  assert len(shown) == DISPLAY_TRACKS_MAX and shown[0]["dRel"] == 100.0 - (DISPLAY_TRACKS_MAX + 4)

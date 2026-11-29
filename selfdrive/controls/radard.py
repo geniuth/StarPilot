@@ -447,6 +447,21 @@ def get_adjacent_stopped(tracks: dict[int, Track], model_data: capnp._DynamicStr
   }
 
 
+DISPLAY_TRACKS_MAX = 16
+DISPLAY_TRACK_MAX_Y = 12.0  # m, about three lanes either side
+
+
+def get_display_tracks(tracks: dict[int, Track], limit: int = DISPLAY_TRACKS_MAX) -> list[dict[str, Any]]:
+  """Every radar track ahead, nearest first, for display only (starpilotRadarState.tracks).
+
+  leadLeft/leadRight are one moving car per side and only exist with the adjacent-lead toggles on,
+  so a HUD drawing just those shows one car where the radar is tracking several.
+  """
+  ahead = [t for t in tracks.values() if t.dRel > 0.0 and abs(t.yRel) < DISPLAY_TRACK_MAX_Y]
+  ahead.sort(key=lambda t: t.dRel)
+  return [t.get_RadarState() for t in ahead[:limit]]
+
+
 class RadarD:
   def __init__(self, radar_ts: float = DT_MDL, delay: float = 0.0, g90_radar_filter: bool = False,
                honda_bosch_a_radar: bool = False):
@@ -680,6 +695,7 @@ class RadarD:
     # lane-change and UI behaviour unchanged.
     if self.ready:
       self.starpilot_radar_state.adjacentStopped = get_adjacent_stopped(self.tracks, sm['modelV2'])
+      self.starpilot_radar_state.tracks = get_display_tracks(self.tracks)
 
     self._remember_post_standstill_state(standstill, bool(self.radar_state.leadOne.status))
 

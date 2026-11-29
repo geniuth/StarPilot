@@ -149,3 +149,31 @@ def test_lead_class_ignored_for_other_object_or_unknown_code():
   assert "k" not in navdy_hud.build_packet(_with_stock_lead(1, 30.0), now=100.0)["lead"]   # undocumented code
   assert "k" not in navdy_hud.build_packet(_with_stock_lead(0, 0.0), now=100.0)["lead"]
   assert "k" not in navdy_hud.build_packet(_sm(), now=100.0)["lead"]                      # platform without it
+
+
+def test_others_carry_every_radar_track():
+  # Adjacent-lead toggles off: leadLeft/leadRight are empty, but the radar tracks a whole queue.
+  sm = _sm()
+  sm.data["starpilotRadarState"] = NS(
+    leadLeft=_lead(0.0, status=False), leadRight=_lead(0.0, status=False),
+    tracks=[
+      _lead(30.4, y=0.2),             # leadOne's own radar point
+      _lead(18.0, y=3.6, a=-2.0),     # left lane, braking
+      _lead(21.0, y=4.0),             # second point on the same left car
+      _lead(26.0, y=-3.4),            # right lane
+      _lead(45.0, y=-3.6, v=0.0),     # right lane, farther, not moving relative to us
+      _lead(52.0, y=3.5, status=False),
+    ])
+  others = navdy_hud.build_packet(sm, now=100.0)["others"]
+  assert [(o["d"], o["y"]) for o in others] == [(18.0, 3.6), (26.0, -3.4), (45.0, -3.6)]
+  assert others[0]["a"] == -2.0
+  assert len(bt_link.slim_packet({"others": others})["others"]) == 3
+
+
+def test_others_are_capped_nearest_first():
+  sm = _sm()
+  sm.data["starpilotRadarState"] = NS(tracks=[_lead(100.0 - 6.0 * i, y=7.0) for i in range(12)])
+  others = navdy_hud.build_packet(sm, now=100.0)["others"]
+  assert len(others) == 8
+  assert [o["d"] for o in others] == sorted(o["d"] for o in others)
+  assert others[0]["d"] == 34.0

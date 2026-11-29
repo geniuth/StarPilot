@@ -254,6 +254,9 @@ struct StarPilotRadarState @0xb86e6369214c01c8 {
   leadLeft @0 :LeadData;
   leadRight @1 :LeadData;
   adjacentStopped @2 :AdjacentStopped;
+  # Every radar track ahead, nearest first, with no lane or motion filter. Display only (Navdy HUD):
+  # no control logic reads it, so leadLeft/leadRight can stay the curated adjacent-lead choice.
+  tracks @3 :List(LeadData);
 
   # A vehicle in an adjacent lane that was observed MOVING and then came to rest.
   # Distinct from leadLeft/leadRight, which are moving-target-only by design.
