@@ -51,8 +51,11 @@ class DRIVER_MONITOR_SETTINGS:
     self._WHEELTOUCH_POLICY_ALERT_1_TIMEOUT = 5.
     self._WHEELTOUCH_POLICY_ALERT_2_TIMEOUT = 15.
     self._WHEELTOUCH_POLICY_ALERT_3_TIMEOUT = 25.
-    self._VISION_POLICY_ALERT_1_TIMEOUT = 5.
-    self._VISION_POLICY_ALERT_2_TIMEOUT = 8.
+    # ID.4: glancing at the center navigation display (low and to the right) reads as a pose
+    # distraction, and short glances add up to the first alert. Alerts 1 and 2 come later
+    # (5 -> 8 s, 8 -> 10 s); the terminal alert, lockout and force-decel timing are unchanged.
+    self._VISION_POLICY_ALERT_1_TIMEOUT = 8.
+    self._VISION_POLICY_ALERT_2_TIMEOUT = 10.
     self._VISION_POLICY_ALERT_3_TIMEOUT = 13.
 
     # no response = alert_3 sustained for certain amount of time
