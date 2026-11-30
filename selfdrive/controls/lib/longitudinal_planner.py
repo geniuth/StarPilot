@@ -19,6 +19,7 @@ from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDX
 from openpilot.selfdrive.controls.lib.lead_behavior import is_radarless_matched_follow_window
 from openpilot.selfdrive.controls.lib.lead_follow_policy import apply as apply_follow_policy
 from openpilot.selfdrive.controls.lib.lead_follow_policy import is_nonurgent_duplicate_vision_follow
+from openpilot.selfdrive.controls.lib.smoothed_bound import SmoothedBound
 from openpilot.selfdrive.controls.lib.longitudinal_vehicle_tunes import (
   get_planner_v_ego,
   get_far_follow_output_slew_rates,
@@ -134,6 +135,17 @@ STANDSTILL_STOPPED_LEAD_GUARD_MAX_BRAKE = 0.26
 LEAD_DEPART_ACCEL_HOLD_TIME = 1.2
 LEAD_DEPART_ACCEL_HOLD_MAX_EGO_SPEED = 2.0
 CLOSE_LEAD_BRAKE_CAP_MAX_TTC = 25.0
+# The close-lead brake cap and the far-lead coast floor switch on/off between 20 Hz updates
+# and made the target jump 0.3-0.7 m/s^2 in 50 ms, felt as repeated brake taps (ID.4 rlogs
+# 2026-11-30). Engage/release them at a bounded rate instead; a cap of -0.8 m/s^2 or harder
+# still applies at once.
+CLOSE_LEAD_CAP_TIGHTEN_STEP = 0.12    # m/s^2 per update (2.4 m/s^3) toward more braking
+CLOSE_LEAD_CAP_RELAX_STEP = 0.08      # m/s^2 per update (1.6 m/s^3) when the cap lets go
+CLOSE_LEAD_CAP_URGENT = -0.8          # m/s^2: at or below this the cap is applied immediately
+CLOSE_LEAD_CAP_SMOOTH_MIN_LEAD_SPEED = 3.0  # m/s: slower (stopped/stopping) leads get the cap at once
+CLOSE_LEAD_CAP_SMOOTH_MIN_TTC = 5.0         # s: closer in time than this gets the cap at once
+FAR_LEAD_COAST_TIGHTEN_STEP = 0.08    # coast floor easing the brake
+FAR_LEAD_COAST_RELAX_STEP = 0.12      # coast floor going away (braking resumes)
 INSIDE_GAP_CLOSING_MIN_EGO_SPEED = 8.0
 INSIDE_GAP_CLOSING_MIN_LEAD_SPEED = 5.0
 INSIDE_GAP_CLOSING_MIN_SPEED = 0.5
@@ -592,6 +604,9 @@ class LongitudinalPlanner:
     self.v_model_error = 0.0
     self.output_a_target = 0.0
     self.output_should_stop = False
+    self.close_lead_cap_smoother = SmoothedBound(CLOSE_LEAD_CAP_TIGHTEN_STEP, CLOSE_LEAD_CAP_RELAX_STEP,
+                                                 urgent=CLOSE_LEAD_CAP_URGENT)
+    self.far_lead_coast_smoother = SmoothedBound(FAR_LEAD_COAST_TIGHTEN_STEP, FAR_LEAD_COAST_RELAX_STEP, floor=True)
     self.far_follow_brake_slew_rate, self.far_follow_release_slew_rate = get_far_follow_output_slew_rates(CP)
     self.far_follow_slew_min_speed = get_far_follow_output_slew_min_speed(CP, VEHICLE_FAR_FOLLOW_SLEW_MIN_SPEED)
     self.untracked_slow_lead_decel_scale = get_untracked_slow_lead_decel_scale(CP)
@@ -2578,6 +2593,7 @@ class LongitudinalPlanner:
       output_a_target = min(output_a_target, approach_lift_cap)
 
     close_lead_caps = []
+    kinematic_close_lead_caps = []  # get_close_lead_brake_cap only; engaged/released at a bounded rate
     rav4_early_lead_caps = []
     tracked_vision_approach_caps = []
     vision_low_speed_stop_active = False
@@ -2602,6 +2618,10 @@ class LongitudinalPlanner:
         cap = self.get_close_lead_brake_cap(lead, v_ego, output_accel_min)
         if cap is not None:
           close_lead_caps.append(cap)
+          closing_speed = v_ego - float(lead.vLead)
+          ttc = float(lead.dRel) / closing_speed if closing_speed > 0.1 else math.inf
+          if float(lead.vLead) >= CLOSE_LEAD_CAP_SMOOTH_MIN_LEAD_SPEED and ttc >= CLOSE_LEAD_CAP_SMOOTH_MIN_TTC:
+            kinematic_close_lead_caps.append(cap)
         cap = get_honda_crv_5g_low_speed_stopped_lead_cap(
           self.CP, lead, v_ego, vision_cap_accel_min,
         )
@@ -2636,8 +2656,19 @@ class LongitudinalPlanner:
         vision_brake_cap_active = True
     else:
       self.vision_lead_approach_confirm_t = 0.0
-    if close_lead_caps:
-      close_lead_brake_cap = min(close_lead_caps)
+    # Vision stop/approach, vehicle-specific and urgent kinematic caps apply at once as before; only
+    # the non-urgent kinematic close-lead cap (moving lead, TTC >= 5 s), whose on/off thresholds and
+    # aLeadK term made the target jump, is rate-limited.
+    immediate_caps = list(close_lead_caps)
+    for cap in kinematic_close_lead_caps:
+      immediate_caps.remove(cap)
+    smoothed_kinematic_cap = self.close_lead_cap_smoother.update(
+      min(kinematic_close_lead_caps) if kinematic_close_lead_caps else None, prev_output_a_target, output_a_target,
+    )
+    if smoothed_kinematic_cap is not None:
+      immediate_caps.append(smoothed_kinematic_cap)
+    if immediate_caps:
+      close_lead_brake_cap = min(immediate_caps)
       self.a_desired = min(self.a_desired, close_lead_brake_cap)
       output_a_target = min(output_a_target, close_lead_brake_cap)
 
@@ -3110,6 +3141,7 @@ class LongitudinalPlanner:
       not output_should_stop and
       not vision_low_speed_stop_active and
       not close_lead_caps and
+      not self.close_lead_cap_smoother.active and
       not panic_bypass and
       not depart_safety_veto and
       inside_gap_closing_cap is None and
@@ -3118,12 +3150,18 @@ class LongitudinalPlanner:
       not bool(getattr(sm['starpilotPlan'], 'stopSignConfirmed', False))
     )
     if far_lead_coast_allowed:
-      output_a_target = get_far_lead_coast_cap(
-        comfort_lead,
-        scene_v_ego,
-        desired_gap,
-        output_a_target,
+      # get_far_lead_coast_cap returns max(target, -FAR_LEAD_COAST_MAX_DECEL) when active,
+      # so probing with a very low target yields the floor itself (or the probe when inactive).
+      probe = -10.0
+      floor = get_far_lead_coast_cap(comfort_lead, scene_v_ego, desired_gap, probe)
+      far_lead_coast_floor = self.far_lead_coast_smoother.update(
+        floor if floor > probe else None, prev_output_a_target, output_a_target,
       )
+      if far_lead_coast_floor is not None:
+        output_a_target = max(output_a_target, far_lead_coast_floor)
+    else:
+      # Disallowed for a safety/stop reason: drop the coast floor at once, never fade it.
+      self.far_lead_coast_smoother.reset()
 
     if radar_gap_settle_active:
       output_a_target = RADAR_STANDSTILL_GAP_SETTLE_ACCEL
