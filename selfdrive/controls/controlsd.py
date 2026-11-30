@@ -748,7 +748,8 @@ class Controls:
       bool(self.sm.all_checks(['modelV2'])),
       self.starpilot_toggles.lane_centering_pause_on_signal,
       bool(CS.leftBlinker or CS.rightBlinker),
-      bool(CS.steeringPressed))
+      bool(CS.steeringPressed),
+      low_speed_enabled=True)  # below 5 m/s, independent of the LaneCentering toggle
 
     if self.genesis_highway_stabilizer is not None:
       stabilize_genesis = (CC.latActive and isinstance(self.LaC, LatControlTorque) and

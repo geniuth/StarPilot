@@ -27,16 +27,36 @@ _E2E_MIN_LANE_AUTHORITY = 0.20
 _E2E_BOUNDARY_LANE_AUTHORITY = 0.50
 _E2E_BOUNDARY_MARGIN = 0.40
 
+# Low-speed line-clearance keeping (below _MIN_V_EGO). In stop-and-go traffic the model does not
+# always re-centre, and the car can creep onto a lane line over tens of seconds (2026-11-30 route
+# 00000169 seg 23: soundproof tunnel at 7-11 km/h, 2.98 m lane, car side reached the right line
+# before the driver corrected). This mode steers away from a clearly detected lane line only when
+# the line is closer than _LOW_SPEED_MIN_LINE_CLEARANCE to the car centre, and only back to that
+# clearance, so deliberate model offsets are left alone (seg 32-33: 0.3 m left of centre beside
+# trucks in a 3.4 m lane). It ignores the model path, runs only while the model is not turning,
+# with no blinker and no driver input, and uses the same correction cap as the normal mode.
+_LOW_SPEED_V = (0.5, 1.5, 4.5, _MIN_V_EGO)  # m/s: fade in, full, fade out, normal mode takes over
+_LOW_SPEED_LOOKAHEAD = 8.0                  # m
+_LOW_SPEED_MIN_LANE_PROB = 0.8
+_LOW_SPEED_MAX_LANE_WIDTH = 4.2             # m, wider usually means a fork, merge or turn pocket
+_LOW_SPEED_MAX_MODEL_CURVATURE = 0.004      # 1/m (~9 deg of wheel on ID.4): the model is turning
+_LOW_SPEED_MIN_LINE_CLEARANCE = 1.30        # m from car centre to the nearest line (~0.35 m wheel-to-line)
+_LOW_SPEED_CENTER_ERROR_DEADBAND = 0.10     # m, minimum deadband in narrow lanes
+_LOW_SPEED_SMOOTH_TAU = 1.0                 # s
+
 
 class LaneCenteringController:
   def __init__(self) -> None:
     self._correction = 0.0
+    self._low_speed_correction = 0.0
 
   def reset(self) -> None:
     self._correction = 0.0
+    self._low_speed_correction = 0.0
 
   def update(self, model_curvature, model_v2, v_ego, enabled, offset, e2e_authority, lat_active, model_valid,
-             pause_on_signal=False, turn_signal_active=False, driver_override=False) -> float:
+             pause_on_signal=False, turn_signal_active=False, driver_override=False,
+             low_speed_enabled=False) -> float:
     model_curvature = float(model_curvature)
 
     try:
@@ -47,11 +67,19 @@ class LaneCenteringController:
       self.reset()
       return model_curvature
 
-    if not np.isfinite([v_ego, offset, e2e_authority]).all():
+    if not np.isfinite([v_ego, offset, e2e_authority, model_curvature]).all():
       self.reset()
       return model_curvature
 
-    if not model_valid or not enabled or not lat_active or v_ego < _MIN_V_EGO:
+    if v_ego < _MIN_V_EGO:
+      if not (low_speed_enabled and model_valid and lat_active) or driver_override:
+        self.reset()
+        return model_curvature
+      self._correction = 0.0
+      return model_curvature + self._update_low_speed(model_curvature, model_v2, v_ego, turn_signal_active)
+
+    self._low_speed_correction = 0.0
+    if not model_valid or not enabled or not lat_active:
       self.reset()
       return model_curvature
 
@@ -84,6 +112,66 @@ class LaneCenteringController:
     target = float(np.clip(raw_correction, -_MAX_RAW_CORRECTION, _MAX_RAW_CORRECTION)) * _MAX_GAIN
     self._correction = float(smooth_value(target, self._correction, _SMOOTH_TAU, dt=DT_CTRL))
     return model_curvature + self._correction
+
+  def _update_low_speed(self, model_curvature: float, model_v2, v_ego: float, turn_signal_active: bool) -> float:
+    """Filtered low-speed correction, already scaled by the speed fade (0 at both ends of the window)."""
+    speed_weight = float(np.interp(v_ego, _LOW_SPEED_V, (0.0, 1.0, 1.0, 0.0)))
+    target = 0.0
+    if not turn_signal_active and abs(model_curvature) <= _LOW_SPEED_MAX_MODEL_CURVATURE:
+      try:
+        lane_change = model_v2.meta.laneChangeState != log.LaneChangeState.off
+      except (AttributeError, TypeError, ValueError):
+        lane_change = True
+      if lane_change:
+        self._low_speed_correction = 0.0
+        return 0.0
+      valid, raw_correction = self._raw_low_speed_correction(model_v2)
+      if valid:
+        target = float(np.clip(raw_correction, -_MAX_RAW_CORRECTION, _MAX_RAW_CORRECTION)) * _MAX_GAIN
+    self._low_speed_correction = float(smooth_value(target, self._low_speed_correction, _LOW_SPEED_SMOOTH_TAU, dt=DT_CTRL))
+    return self._low_speed_correction * speed_weight
+
+  @staticmethod
+  def _raw_low_speed_correction(model_v2) -> tuple[bool, float]:
+    """Pure-pursuit curvature toward the lane-line centre at a fixed lookahead, ignoring the model path."""
+    try:
+      lane_lines = model_v2.laneLines
+      probs = np.asarray(model_v2.laneLineProbs, dtype=float)
+      stds = np.asarray(model_v2.laneLineStds, dtype=float)
+      if len(lane_lines) < 3 or probs.size < 3 or stds.size < 3:
+        return False, 0.0
+      if not np.isfinite(probs[[1, 2]]).all() or not np.isfinite(stds[[1, 2]]).all():
+        return False, 0.0
+      if np.any(probs[[1, 2]] < _LOW_SPEED_MIN_LANE_PROB) or np.any(probs[[1, 2]] > 1.0):
+        return False, 0.0
+      if np.any(stds[[1, 2]] < 0.0) or np.any(stds[[1, 2]] > _MAX_LANE_STD):
+        return False, 0.0
+
+      left_x = np.asarray(lane_lines[1].x, dtype=float)
+      left_y = np.asarray(lane_lines[1].y, dtype=float)
+      right_x = np.asarray(lane_lines[2].x, dtype=float)
+      right_y = np.asarray(lane_lines[2].y, dtype=float)
+      if not (LaneCenteringController._valid_path(left_x, left_y) and LaneCenteringController._valid_path(right_x, right_y)):
+        return False, 0.0
+      if not all(LaneCenteringController._covers(x, _LOW_SPEED_LOOKAHEAD) for x in (left_x, right_x)):
+        return False, 0.0
+
+      left = float(np.interp(_LOW_SPEED_LOOKAHEAD, left_x, left_y))
+      right = float(np.interp(_LOW_SPEED_LOOKAHEAD, right_x, right_y))
+      width = right - left
+      if not _MIN_LANE_WIDTH <= width <= _LOW_SPEED_MAX_LANE_WIDTH:
+        return False, 0.0
+
+      # Only the part of the centre offset that brings a line closer than the minimum clearance.
+      deadband = max(_LOW_SPEED_CENTER_ERROR_DEADBAND, 0.5 * width - _LOW_SPEED_MIN_LINE_CLEARANCE)
+      error = 0.5 * (left + right)
+      error_abs = abs(error)
+      if error_abs <= deadband:
+        return True, 0.0
+      error = float(np.copysign(error_abs - deadband, error))
+      return True, float(2.0 * error / _LOW_SPEED_LOOKAHEAD ** 2)
+    except (AttributeError, IndexError, TypeError, ValueError):
+      return False, 0.0
 
   @staticmethod
   def _valid_path(x, y) -> bool:

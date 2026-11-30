@@ -249,3 +249,147 @@ def test_visual_direction_uses_filtered_correction_in_deadband():
 def test_visual_direction_follows_applied_correction():
   model = _model(left=-1.5, right=2.1)
   assert get_lane_centering_visual_direction(model, _V_EGO, 0.0, 0.0, True, True, applied_correction=-0.001) == -1
+
+
+# Low-speed lane-line centering (below 5 m/s)
+
+_LOW_V = 2.5
+_LOW_CAP = 0.004 * 0.30
+
+
+def _low(controller, model, *, speed=_LOW_V, model_curvature=0.0, enabled=False, active=True, valid=True,
+         turn_signal_active=False, driver_override=False):
+  return controller.update(model_curvature, model, speed, enabled, 0.0, 1.0, active, valid,
+                           True, turn_signal_active, driver_override, low_speed_enabled=True) - model_curvature
+
+
+def _low_converge(model, controller=None, n=1000, **kwargs):
+  controller = controller or LaneCenteringController()
+  output = 0.0
+  for _ in range(n):
+    output = _low(controller, model, **kwargs)
+  return controller, output
+
+
+def test_low_speed_is_off_unless_requested():
+  model = _model(left=-1.2, right=1.9)
+  controller = LaneCenteringController()
+  for _ in range(300):
+    assert _update(controller, model, speed=_LOW_V) == 0.0
+
+
+@pytest.mark.parametrize("direction", [-1.0, 1.0])
+def test_low_speed_steers_toward_lane_center_without_toggle(direction):
+  # Lane center 0.35 m to one side; the LaneCentering toggle is off (enabled=False).
+  model = _model(left=-1.55 + direction * 0.35, right=1.55 + direction * 0.35)
+  _, output = _low_converge(model)
+  assert output * direction > 0.0
+  assert abs(output) <= _LOW_CAP + 1e-9
+
+
+def test_low_speed_ignores_model_path():
+  # At crawl speed behind a close lead the model path is a few metres long; only lane lines count.
+  lane = dict(left=-1.2, right=1.9)
+  _, straight = _low_converge(_model(**lane, model_y=0.0))
+  _, offset_path = _low_converge(_model(**lane, model_y=1.5, path_std=0.1))
+  assert straight == pytest.approx(offset_path)
+
+
+def test_low_speed_small_error_is_deadbanded():
+  _, output = _low_converge(_model(left=-1.5, right=1.68))
+  assert output == 0.0
+
+
+def test_low_speed_leaves_comfortable_offset_alone():
+  # 3.4 m lane, 0.35 m left of centre (e.g. keeping off trucks): nearest line still 1.35 m away.
+  _, output = _low_converge(_model(left=-1.35, right=2.05))
+  assert output == 0.0
+
+
+def test_low_speed_corrects_same_offset_in_narrow_lane():
+  # 2.9 m lane, 0.35 m right of centre: the right line is 1.10 m from the car centre.
+  _, output = _low_converge(_model(left=-1.8, right=1.1))
+  assert output < 0.0
+
+
+def test_low_speed_tunnel_scene_steers_left():
+  # Route 00000169 seg 23 at t=43.6 s: lane L -2.10 / R +0.96 (car 0.57 m right of centre).
+  _, output = _low_converge(_model(left=-2.10, right=0.96))
+  assert output == pytest.approx(-_LOW_CAP, abs=1e-6)
+
+
+def test_low_speed_is_capped():
+  _, output = _low_converge(_model(left=-0.5, right=2.6))
+  assert output == pytest.approx(_LOW_CAP, abs=1e-6)
+
+
+@pytest.mark.parametrize("speed,expected", [(0.3, 0.0), (1.0, 0.5), (3.0, 1.0), (4.75, 0.5)])
+def test_low_speed_fades_with_speed(speed, expected):
+  model = _model(left=-0.5, right=2.6)
+  _, output = _low_converge(model, speed=speed)
+  assert output == pytest.approx(expected * _LOW_CAP, abs=1e-6)
+
+
+def test_low_speed_hands_off_at_normal_speed_without_step():
+  model = _model(left=-0.5, right=2.6)
+  controller, _ = _low_converge(model, speed=3.0)
+  near = _low(controller, model, speed=4.999)
+  assert abs(near) < 1e-5
+  # Above the window the normal mode applies; with the toggle off it is a no-op.
+  assert _low(controller, model, speed=5.0) == 0.0
+
+
+def test_low_speed_hands_off_to_enabled_normal_mode_from_zero():
+  model = _model(left=-0.5, right=2.6, path_std=0.6)
+  controller, _ = _low_converge(model, speed=3.0)
+  first = _low(controller, model, speed=5.0, enabled=True)
+  _, steady = _low_converge(model, speed=5.0, enabled=True)
+  assert 0.0 < first < steady
+
+
+@pytest.mark.parametrize("gate", [
+  {"turn_signal_active": True},
+  {"model_curvature": 0.005},
+])
+def test_low_speed_fades_out_when_turning(gate):
+  model = _model(left=-0.5, right=2.6)
+  controller, centered = _low_converge(model)
+  assert centered > 0.0
+  fading = _low(controller, model, **gate)
+  assert 0.0 < fading < centered
+  _, faded = _low_converge(model, controller=controller, **gate)
+  assert abs(faded) < 1e-6
+
+
+@pytest.mark.parametrize("gate", [{"driver_override": True}, {"active": False}, {"valid": False}])
+def test_low_speed_hard_gates_reset(gate):
+  model = _model(left=-0.5, right=2.6)
+  controller, centered = _low_converge(model)
+  assert centered > 0.0
+  assert _low(controller, model, **gate) == 0.0
+  assert 0.0 < _low(controller, model) < centered
+
+
+def test_low_speed_lane_change_resets():
+  controller, centered = _low_converge(_model(left=-0.5, right=2.6))
+  assert centered > 0.0
+  assert _low(controller, _model(left=-0.5, right=2.6, lane_change=1)) == 0.0
+
+
+@pytest.mark.parametrize("model_kwargs", [
+  {"left": -0.5, "right": 2.6, "lane_prob": 0.75},   # not confident enough for low speed
+  {"left": -1.8, "right": 2.6},                      # 4.4 m: fork, merge or turn pocket
+  {"left": -0.5, "right": 2.6, "lane_std": 0.4},
+])
+def test_low_speed_requires_clear_lane(model_kwargs):
+  _, output = _low_converge(_model(**model_kwargs))
+  assert output == 0.0
+
+
+def test_low_speed_lane_lines_must_reach_lookahead():
+  model = _model(left=-0.5, right=2.6)
+  short = _XS < 7.0
+  model.laneLines[2].x = model.laneLines[2].x[short]
+  model.laneLines[2].y = model.laneLines[2].y[short]
+  _, output = _low_converge(model)
+  assert output == 0.0
