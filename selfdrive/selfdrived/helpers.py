@@ -56,3 +56,31 @@ class ExcessiveActuationCheck:
         excessive_type = ExcessiveActuationType.LATERAL
 
     return excessive_type
+
+
+NDA_CAMERA_SOUND_EVERY = 3  # the speed-camera message stays up; it beeps on every 3rd warning tick
+
+
+class NdaCameraWarningCadence:
+  """When the NDA speed-camera warning beeps.
+
+  It ticks at get_nda_camera_warning_policy's interval (faster the more we are over the limit) and
+  sounds on the first tick of an approach and then every `sound_every`-th tick, each for `duration`.
+  """
+  def __init__(self, sound_every: int = NDA_CAMERA_SOUND_EVERY):
+    self.sound_every = max(int(sound_every), 1)
+    self.reset()
+
+  def reset(self) -> None:
+    self.last_tick = -math.inf
+    self.ticks = 0
+    self.sound_until = -math.inf
+
+  def update(self, now: float, interval: float, duration: float) -> bool:
+    """Return True while the warning should make its sound."""
+    if now - self.last_tick >= interval:
+      self.last_tick = now
+      if self.ticks % self.sound_every == 0:
+        self.sound_until = now + duration
+      self.ticks += 1
+    return now < self.sound_until

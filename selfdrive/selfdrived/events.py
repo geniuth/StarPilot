@@ -356,7 +356,9 @@ def nda_camera_warning_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.
     f"{limit_text} 📸 {distance_text}",
     "",
     alert_status, AlertSize.small,
-    Priority.HIGH, VisualAlert.none, audible_alert, duration)
+    # LOWER: the message stays up for the whole approach, so every safety alert (driver monitoring,
+    # LDW, steer saturated) must win over it; a permanent alert that started earlier loses to it.
+    Priority.LOWER, VisualAlert.none, audible_alert, duration)
 
 
 def calibration_incomplete_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality, starpilot_toggles: SimpleNamespace) -> Alert:

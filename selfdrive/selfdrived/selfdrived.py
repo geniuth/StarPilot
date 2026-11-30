@@ -26,7 +26,7 @@ from openpilot.selfdrive.car.cruise_state import should_flag_cruise_mismatch
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.road_speed_limiter import SpeedLimiter
 from openpilot.selfdrive.selfdrived.events import Events, ET, get_nda_camera_warning_policy
-from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
+from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck, NdaCameraWarningCadence
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
 from openpilot.selfdrive.selfdrived.alert_sound import filter_forcing_stop_alert_sound
@@ -314,7 +314,9 @@ class SelfdriveD:
     self.distance_pressed_previously = False
     self.display_timer = 0
     self.last_below_steer_speed_alert_time = -float("inf")
-    self.last_nda_camera_warn_time = -float("inf")
+    self.nda_camera_cadence = NdaCameraWarningCadence()
+    self.nda_camera_sound = False
+    self.nda_camera_last_dist = 0.0
     self.last_steer_saturated_alert_time = -float("inf")
     self.forcing_stop_chime_played = False
 
@@ -331,23 +333,30 @@ class SelfdriveD:
     self.FPCP = messaging.log_from_bytes(self.params.get("StarPilotCarParams", block=True), custom.StarPilotCarParams)
 
   def update_nda_camera_warning(self, CS: car.CarState) -> None:
-    """Warn while approaching an NDA enforcement camera faster than 85% of its limit. Display/sound only."""
+    """Show the NDA enforcement-camera warning the whole time we approach faster than 85% of its limit.
+
+    Display/sound only. The message stays up; NdaCameraWarningCadence beeps on every 3rd warning tick.
+    """
+    self.nda_camera_sound = False
     navi_frame = self.sm.recv_frame.get('naviData', 0)
     navi_recent = navi_frame > 0 and (self.sm.frame - navi_frame) * DT_CTRL < 2.0
     if not navi_recent:
+      self.nda_camera_cadence.reset()
       return
 
     apply_limit_speed, _, left_dist, _, _ = SpeedLimiter.instance().get_max_speed(CS, float(CS.vCruise))
     current_speed_kph = max(float(CS.vEgo), 0.0) * CV.MS_TO_KPH
     if apply_limit_speed <= 0 or left_dist <= 2.0 or left_dist >= 1000.0 or current_speed_kph <= 5.0:
+      self.nda_camera_cadence.reset()
       return
+    if left_dist > self.nda_camera_last_dist + 50.0:
+      self.nda_camera_cadence.reset()  # a new camera ahead: its first warning beeps
+    self.nda_camera_last_dist = left_dist
 
-    _, alert_interval, _, _ = get_nda_camera_warning_policy(current_speed_kph, apply_limit_speed)
+    _, alert_interval, alert_duration, _ = get_nda_camera_warning_policy(current_speed_kph, apply_limit_speed)
     if current_speed_kph > apply_limit_speed * 0.85:
-      now = time.monotonic()
-      if now - self.last_nda_camera_warn_time >= alert_interval:
-        self.events.add(EventName.ndaCameraWarn)
-        self.last_nda_camera_warn_time = now
+      self.events.add(EventName.ndaCameraWarn)
+      self.nda_camera_sound = self.nda_camera_cadence.update(time.monotonic(), alert_interval, alert_duration)
 
   def update_ecu_disable_failed(self):
     if self.ecu_disable_failed_checked:
@@ -943,6 +952,10 @@ class SelfdriveD:
     alerts = self.events.create_alerts(self.state_machine.current_alert_types, [self.CP, CS, self.sm, self.is_metric,
                                                                                 self.state_machine.soft_disable_timer, pers,
                                                                                 self.starpilot_toggles])
+    if not self.nda_camera_sound:
+      for alert in alerts:
+        if alert.alert_type.startswith("ndaCameraWarn/"):
+          alert.audible_alert = log.SelfdriveState.AudibleAlert.none
     self.AM.add_many(self.sm.frame, alerts)
     self.AM.process_alerts(self.sm.frame, clear_event_types)
 
