@@ -4407,3 +4407,77 @@ def test_near_duplicate_lead_source_hysteresis_skips_distinct_leads():
 
   assert lead_0_bias == 0.0
   assert lead_1_bias == 0.0
+
+
+def _following_lead(a_lead, d_rel=65.0, v_lead=14.5):
+  # 2026-12-01 route 0000016b, t=323-329 s: ego ~63 km/h, lead ~52 km/h 55-70 m ahead, radar aLeadK noisy.
+  return make_lead(status=True, d_rel=d_rel, v_lead=v_lead, a_lead=a_lead, radar=True, model_prob=1.0)
+
+
+def _noisy_a_lead(n):
+  return [(-0.5, 0.8, -0.3, 0.5, -0.45, 0.9)[(i // 8) % 6] for i in range(n)]
+
+
+def test_nonurgent_close_lead_cap_does_not_cycle_on_noisy_lead_accel():
+  CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
+  planner = LongitudinalPlanner(CP, init_v=17.5)
+  v_ego = 17.5
+  raw_on, engaged = [], []
+  for a_lead in _noisy_a_lead(200):
+    lead = _following_lead(a_lead)
+    raw_on.append(planner.get_close_lead_brake_cap(lead, v_ego, -3.0) is not None)
+    demand = planner.get_nonurgent_close_lead_demand(0, lead, v_ego)
+    assert demand is not None
+    engaged.append(planner.update_close_lead_cap_engagement(demand, True))
+
+  def switches(x):
+    return sum(x[i] != x[i + 1] for i in range(len(x) - 1))
+
+  assert switches(raw_on) >= 20         # the raw cap flickers with aLeadK
+  assert switches(engaged) <= 2         # the filtered, hysteretic cap does not
+
+
+def test_nonurgent_close_lead_demand_tracks_sustained_lead_braking():
+  CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
+  planner = LongitudinalPlanner(CP, init_v=17.5)
+  lead = _following_lead(-0.6)
+  for _ in range(60):  # 3 s
+    demand = planner.get_nonurgent_close_lead_demand(0, lead, 17.5)
+  raw = -planner.get_close_lead_brake_cap(lead, 17.5, -3.0)
+  assert demand == pytest.approx(raw, abs=0.02)
+
+
+def test_hard_braking_lead_counts_unfiltered():
+  CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
+  planner = LongitudinalPlanner(CP, init_v=17.5)
+  for _ in range(40):
+    planner.get_nonurgent_close_lead_demand(0, _following_lead(0.0), 17.5)
+  lead = _following_lead(-1.5)
+  demand = planner.get_nonurgent_close_lead_demand(0, lead, 17.5)
+  assert demand == pytest.approx(-planner.get_close_lead_brake_cap(lead, 17.5, -3.0), abs=1e-6)
+
+
+def test_slow_or_close_lead_keeps_raw_close_lead_cap():
+  CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
+  planner = LongitudinalPlanner(CP, init_v=17.5)
+  assert planner.get_nonurgent_close_lead_demand(0, _following_lead(0.0, v_lead=2.0), 17.5) is None
+  assert planner.get_nonurgent_close_lead_demand(1, _following_lead(0.0, d_rel=20.0, v_lead=12.0), 17.5) is None
+
+
+def test_close_lead_accel_filter_restarts_on_new_lead():
+  CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
+  planner = LongitudinalPlanner(CP, init_v=17.5)
+  for _ in range(40):
+    planner.update_close_lead_accel_filter(0, _following_lead(0.0))
+  assert planner.update_close_lead_accel_filter(0, _following_lead(-0.7, d_rel=40.0)) == pytest.approx(-0.7)
+  assert planner.update_close_lead_accel_filter(0, make_lead(status=False)) is None
+
+
+def test_close_lead_cap_releases_when_lead_control_stops():
+  CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
+  planner = LongitudinalPlanner(CP, init_v=17.5)
+  assert planner.update_close_lead_cap_engagement(0.3, True)
+  assert planner.update_close_lead_cap_engagement(0.15, True)      # hysteresis holds
+  assert not planner.update_close_lead_cap_engagement(0.10, True)  # below release
+  assert planner.update_close_lead_cap_engagement(0.3, True)
+  assert not planner.update_close_lead_cap_engagement(0.3, False)
