@@ -43,6 +43,13 @@ def starpilot_aol_enabled(sm):
 #  We recommend that you do not change these numbers from the defaults.
 # ******************************************************************************************
 
+# TEST BRANCH ONLY (DisableDMtest): driver monitoring never alerts, locks out or forces a decel.
+# The camera model and dmonitoringd keep running and publishing driverMonitoringState, because
+# selfdrived disengages on a missing/stale service; only the verdict is pinned to "attentive".
+# Do not merge this into a driving branch.
+DM_DISABLED = True
+
+
 class DRIVER_MONITOR_SETTINGS:
   def __init__(self):
     # https://eur-lex.europa.eu/legal-content/EN/TXT/PDF/?uri=OJ:L_202501899
@@ -176,7 +183,7 @@ class DriverMonitoring:
     self.cnt_since_alert_3 = 0
     self.no_response_timeout = int(self.settings._NO_RESPONSE_TIMEOUT / DT_DMON)
     self.no_response_cnt = 0
-    self.lockout_active = Params().get_bool("DriverTooDistracted")
+    self.lockout_active = False if DM_DISABLED else Params().get_bool("DriverTooDistracted")
     self.lockout_count = Params().get("DriverLockoutCount") or 0
     self.lockout_duration = self.settings._LOCKOUT_TIMES[min(max(self.lockout_count - 1, 0), len(self.settings._LOCKOUT_TIMES) - 1)]
     self.lockout_time_elapsed = 0
@@ -336,6 +343,14 @@ class DriverMonitoring:
   def _update_events(self, driver_engaged, op_engaged, lowspeed, wrong_gear):
     self.alert_level = AlertLevel.none
     self.driver_interacting = driver_engaged
+
+    if DM_DISABLED:
+      self.lockout_active = False
+      self.alert_3_cnt = 0
+      self.cnt_since_alert_3 = 0
+      self.no_response_cnt = 0
+      self._reset_awareness()
+      return
 
     if self.alert_3_cnt >= self.settings._MAX_ALERT_3 or self.no_response_cnt >= self.settings._MAX_NO_RESPONSE:
       if not self.lockout_active:

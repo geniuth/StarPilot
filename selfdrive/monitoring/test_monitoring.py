@@ -1,8 +1,10 @@
 from types import SimpleNamespace
 
+import pytest
+
 from cereal import log
 from openpilot.common.realtime import DT_DMON
-from openpilot.selfdrive.monitoring.policy import DriverMonitoring, DRIVER_MONITOR_SETTINGS, starpilot_aol_enabled
+from openpilot.selfdrive.monitoring.policy import DM_DISABLED, DriverMonitoring, DRIVER_MONITOR_SETTINGS, starpilot_aol_enabled
 
 EventName = log.OnroadEvent.EventName
 dm_settings = DRIVER_MONITOR_SETTINGS()
@@ -59,7 +61,20 @@ class FakeSubMaster:
     return self.data[service]
 
 
+# Tests that need driver monitoring to raise alerts; the DisableDMtest branch pins DM to "attentive".
+ALERTING_TESTS = {
+  "test_fully_distracted_driver", "test_distracted_lockout", "test_invisible_lockout", "test_fully_invisible_driver",
+  "test_normal_driver", "test_biggest_comma_fan", "test_sometimes_transparent_commuter", "test_last_second_responder",
+  "test_long_traffic_light_victim", "test_distracted_then_stops", "test_somehow_indecisive_model",
+}
+
+
 class TestMonitoring:
+  @pytest.fixture(autouse=True)
+  def _skip_alerting_when_disabled(self, request):
+    if DM_DISABLED and request.node.originalname in ALERTING_TESTS:
+      pytest.skip("driver monitoring disabled on this test branch")
+
   def _run_seq(self, msgs, interaction, engaged, lowspeed):
     DM = DriverMonitoring()
     alert_lvls = []
@@ -255,3 +270,16 @@ class TestMonitoring:
     assert alert_lvls[int((INVISIBLE_SECONDS_TO_ORANGE-1+DT_DMON*s._HI_STD_FALLBACK_TIME-0.1)/DT_DMON)] == 1
     assert alert_lvls[int((INVISIBLE_SECONDS_TO_ORANGE-1+DT_DMON*s._HI_STD_FALLBACK_TIME+0.1)/DT_DMON)] == 2
     assert alert_lvls[int((INVISIBLE_SECONDS_TO_RED-1+DT_DMON*s._HI_STD_FALLBACK_TIME+0.1)/DT_DMON)] == 3
+
+
+@pytest.mark.skipif(not DM_DISABLED, reason="only on the DisableDMtest branch")
+@pytest.mark.parametrize("msg", [msg_DISTRACTED, msg_NO_FACE_DETECTED, msg_DISTRACTED_UNCERTAIN])
+def test_disabled_dm_never_alerts_locks_out_or_decels(msg):
+  DM = DriverMonitoring()
+  for _ in range(int(TEST_TIMESPAN / DT_DMON)):
+    DM._update_states(msg, [0, 0, 0], 30, True, False)
+    DM._update_events(False, True, False, False)
+    assert DM.alert_level == log.DriverMonitoringState.AlertLevel.none
+  packet = DM.get_state_packet().driverMonitoringState
+  assert not packet.lockout and not packet.alwaysOnLockout and not packet.noResponseForceDecel
+  assert packet.alert3Count == 0 and packet.noResponseCount == 0
