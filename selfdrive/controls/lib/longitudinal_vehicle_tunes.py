@@ -888,3 +888,20 @@ def get_stop_sign_low_speed_hold(car_params):
   if str(getattr(car_params, "carFingerprint", car_params)) == "KIA_CARNIVAL_2025":
     return KIA_CARNIVAL_2025_STOP_SIGN_LOW_SPEED_HOLD
   return None
+
+
+def uses_mpc_only_longitudinal(CP):
+  """VW MEB follows the MPC target directly, without the planner's post-MPC lead caps.
+
+  ID.4 (2026-12-01): the heuristic caps and the follow policy switched on and off on noisy MEB radar
+  (aLeadK swinging -0.5..+1.0 behind a steady lead) and the brake pulsed while following. The
+  nmirror-bridge branch, which the owner found smooth, plans with the MPC alone. Stop/launch handling
+  and the accel-limit clip still apply.
+  """
+  if getattr(CP, "brand", "") != "volkswagen":
+    return False
+  try:
+    from opendbc.car.volkswagen.values import VolkswagenFlags
+  except ImportError:
+    return False
+  return bool(int(getattr(CP, "flags", 0)) & VolkswagenFlags.MEB.value)

@@ -20,6 +20,7 @@ from openpilot.selfdrive.controls.lib.lead_behavior import is_radarless_matched_
 from openpilot.selfdrive.controls.lib.lead_follow_policy import apply as apply_follow_policy
 from openpilot.selfdrive.controls.lib.lead_follow_policy import is_nonurgent_duplicate_vision_follow
 from openpilot.selfdrive.controls.lib.smoothed_bound import SmoothedBound
+from openpilot.selfdrive.controls.lib.longitudinal_vehicle_tunes import uses_mpc_only_longitudinal
 from openpilot.selfdrive.controls.lib.longitudinal_vehicle_tunes import (
   get_planner_v_ego,
   get_far_follow_output_slew_rates,
@@ -448,6 +449,11 @@ def get_far_lead_coast_cap(lead, v_ego, desired_gap, output_a_target):
 
 # Restored planner constants retained by CEM, stop, and departure paths.
 A_CRUISE_MIN = -1.0
+# MPC-only cars (VW MEB) use nmirror-bridge's decel floor: -2.0 for cruise, ramped in from the current
+# accel over 2 s after engaging, and the planner output is not clipped to it (lead braking is bounded
+# only by ACCEL_MIN, inside the MPC).
+MPC_ONLY_CRUISE_MIN_ACCEL = -2.0
+MPC_ONLY_RESET_DECEL_RAMP_TIME = 2.0
 # The stop distance runs ~9 m long through the mid-approach, which leaves the obstacle slack
 # so it stays silent and deceleration sags. Multiplicative so the trim scales with what is
 # left. Note the car parks where the obstacle sits, so this is also a placement bias — 0.85
@@ -619,6 +625,10 @@ class LongitudinalPlanner:
     self.far_lead_coast_smoother = SmoothedBound(FAR_LEAD_COAST_TIGHTEN_STEP, FAR_LEAD_COAST_RELAX_STEP, floor=True)
     self.close_lead_accel_state = [None, None]  # per lead slot: (filtered aLeadK, dRel, vLead)
     self.close_lead_cap_engaged = False
+    # VW MEB: no post-MPC lead caps / follow shaping (see uses_mpc_only_longitudinal)
+    self.mpc_only_longitudinal = uses_mpc_only_longitudinal(CP)
+    self.mpc_only_reset_ramp_t = 0.0
+    self.mpc_only_reset_start_a = 0.0
     self.far_follow_brake_slew_rate, self.far_follow_release_slew_rate = get_far_follow_output_slew_rates(CP)
     self.far_follow_slew_min_speed = get_far_follow_output_slew_min_speed(CP, VEHICLE_FAR_FOLLOW_SLEW_MIN_SPEED)
     self.untracked_slow_lead_decel_scale = get_untracked_slow_lead_decel_scale(CP)
@@ -2119,7 +2129,8 @@ class LongitudinalPlanner:
     prev_accel_constraint = not (reset_state or sm['carState'].standstill)
 
     if self.mpc.mode == 'acc':
-      accel_limits = [sm['starpilotPlan'].minAcceleration, sm['starpilotPlan'].maxAcceleration]
+      cruise_min_accel = MPC_ONLY_CRUISE_MIN_ACCEL if self.mpc_only_longitudinal else sm['starpilotPlan'].minAcceleration
+      accel_limits = [cruise_min_accel, sm['starpilotPlan'].maxAcceleration]
       steer_angle_without_offset = sm['carState'].steeringAngleDeg - sm['liveParameters'].angleOffsetDeg
       accel_limits_turns = limit_accel_in_turns(v_ego, steer_angle_without_offset, accel_limits, self.CP)
       accel_limits_turns[0] = max(get_vehicle_min_accel(self.CP, v_ego), accel_limits_turns[0])
@@ -2133,6 +2144,15 @@ class LongitudinalPlanner:
       self.a_desired = np.clip(sm['carState'].aEgo, accel_limits[0], accel_limits[1])
       self.model_allow_throttle = True
       self.model_allow_throttle_transition_t = 0.0
+      self.mpc_only_reset_ramp_t = MPC_ONLY_RESET_DECEL_RAMP_TIME
+      self.mpc_only_reset_start_a = float(self.a_desired)
+    elif self.mpc_only_longitudinal and self.mpc_only_reset_ramp_t > 0.0:
+      # nmirror: right after engaging, bring the decel floor from the current accel to its limit over 2 s
+      t = float(np.clip(self.mpc_only_reset_ramp_t / MPC_ONLY_RESET_DECEL_RAMP_TIME, 0.0, 1.0))
+      self.mpc_only_reset_ramp_t = max(self.mpc_only_reset_ramp_t - self.dt, 0.0)
+      soft_min_accel = min(0.0, self.mpc_only_reset_start_a - 0.05)
+      ramped_min_accel = soft_min_accel * t + accel_limits_turns[0] * (1.0 - t)
+      accel_limits_turns[0] = max(accel_limits_turns[0], min(0.0, ramped_min_accel))
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
@@ -2220,7 +2240,9 @@ class LongitudinalPlanner:
       tracking_lead or raw_close_lead_control or early_truck_follow or rav4_radar_follow or niro_follow or
       lightning_stopped_radar_follow or
       any(is_toyota_corolla_early_radar_follow_lead(self.CP, lead, scene_v_ego)
-          for lead in (self.lead_one, self.lead_two))
+          for lead in (self.lead_one, self.lead_two)) or
+      # MPC-only cars have no caps to cover the trackingLead debounce: the MPC takes any detected lead.
+      (self.mpc_only_longitudinal and bool(self.lead_one.status or self.lead_two.status))
     )
     lead_one_active = bool(self.lead_one.status and lead_control_active)
     effective_t_follow = self.get_dynamic_t_follow(sm['starpilotPlan'].tFollow, self.lead_one if lead_one_active else None, v_ego)
@@ -2511,6 +2533,7 @@ class LongitudinalPlanner:
     experimental_mlsim = bool(tinygrad_model and self.mlsim and self.mode != 'acc')
     action_t = self.CP.longitudinalActuatorDelay + DT_MDL
     prev_output_a_target = float(self.output_a_target)
+    caps_on = not self.mpc_only_longitudinal
     model_launch_accel = None
     if self.model_launch_armed and not bool(sm['modelV2'].action.shouldStop):
       model_launch_accel = self.get_model_launch_accel(model_launch_v, model_launch_a, action_t, scene_v_ego)
@@ -2631,7 +2654,7 @@ class LongitudinalPlanner:
             VISION_UNTRACKED_SLOW_LEAD_CONFIRM_TIME,
           )
 
-        if self.untracked_slow_lead_confirm_t >= VISION_UNTRACKED_SLOW_LEAD_CONFIRM_TIME:
+        if caps_on and self.untracked_slow_lead_confirm_t >= VISION_UNTRACKED_SLOW_LEAD_CONFIRM_TIME:
           self.a_desired = min(self.a_desired, pretracking_vision_cap)
           output_a_target = min(output_a_target, pretracking_vision_cap)
       else:
@@ -2646,7 +2669,7 @@ class LongitudinalPlanner:
       now_t,
       not tracking_lead,
     )
-    if approach_lift_cap is not None:
+    if caps_on and approach_lift_cap is not None:
       self.a_desired = min(self.a_desired, approach_lift_cap)
       output_a_target = min(output_a_target, approach_lift_cap)
 
@@ -2730,7 +2753,7 @@ class LongitudinalPlanner:
     )
     if smoothed_kinematic_cap is not None:
       immediate_caps.append(smoothed_kinematic_cap)
-    if immediate_caps:
+    if caps_on and immediate_caps:
       close_lead_brake_cap = min(immediate_caps)
       self.a_desired = min(self.a_desired, close_lead_brake_cap)
       output_a_target = min(output_a_target, close_lead_brake_cap)
@@ -3064,11 +3087,12 @@ class LongitudinalPlanner:
     )
     comfort_follow_lead = follow_result.lead
     comfort_lead = follow_result.lead
-    if follow_result.target < output_a_target:
-      self.a_desired = min(self.a_desired, follow_result.target)
-    else:
-      self.a_desired = max(self.a_desired, follow_result.target)
-    output_a_target = follow_result.target
+    if caps_on:
+      if follow_result.target < output_a_target:
+        self.a_desired = min(self.a_desired, follow_result.target)
+      else:
+        self.a_desired = max(self.a_desired, follow_result.target)
+      output_a_target = follow_result.target
 
     # Model-backed braking remains outside the ordinary follow policy. These
     # floors are safety responses, not comfort arbitration.
@@ -3076,7 +3100,7 @@ class LongitudinalPlanner:
       tracked_vision_model_brake_floor = self.get_tracked_vision_model_brake_floor(
         comfort_follow_lead, scene_v_ego, output_accel_min, effective_t_follow, model_desired_accel,
       )
-      if tracked_vision_model_brake_floor is not None:
+      if caps_on and tracked_vision_model_brake_floor is not None:
         self.a_desired = min(self.a_desired, tracked_vision_model_brake_floor)
         output_a_target = min(output_a_target, tracked_vision_model_brake_floor)
 
@@ -3084,26 +3108,28 @@ class LongitudinalPlanner:
       tracked_vision_model_brake_cap = self.get_tracked_vision_model_brake_cap(
         comfort_follow_lead, scene_v_ego, effective_t_follow, model_desired_accel,
       )
-      if tracked_vision_model_brake_cap is not None:
+      if caps_on and tracked_vision_model_brake_cap is not None:
         self.a_desired = max(self.a_desired, tracked_vision_model_brake_cap)
         output_a_target = max(output_a_target, tracked_vision_model_brake_cap)
 
     output_accel_max = no_throttle_output_max if not self.allow_throttle else accel_limits_turns[1]
-    output_a_target = float(np.clip(output_a_target, output_accel_min, output_accel_max))
+    # While disengaged keep the old clip, so the published target stays as before.
+    output_clip_min = ACCEL_MIN if (self.mpc_only_longitudinal and not reset_state) else output_accel_min
+    output_a_target = float(np.clip(output_a_target, output_clip_min, output_accel_max))
 
-    if close_stop_hold_cap is not None:
+    if caps_on and close_stop_hold_cap is not None:
       self.a_desired = min(self.a_desired, close_stop_hold_cap)
       output_a_target = min(output_a_target, close_stop_hold_cap)
 
-    if standstill_stopped_lead_guard_cap is not None:
+    if caps_on and standstill_stopped_lead_guard_cap is not None:
       self.a_desired = min(self.a_desired, standstill_stopped_lead_guard_cap)
       output_a_target = min(output_a_target, standstill_stopped_lead_guard_cap)
 
-    if close_settle_cap is not None:
+    if caps_on and close_settle_cap is not None:
       self.a_desired = min(self.a_desired, close_settle_cap)
       output_a_target = min(output_a_target, close_settle_cap)
 
-    if close_final_guard_cap is not None:
+    if caps_on and close_final_guard_cap is not None:
       self.a_desired = min(self.a_desired, close_final_guard_cap)
       output_a_target = min(output_a_target, close_final_guard_cap)
 
@@ -3112,7 +3138,7 @@ class LongitudinalPlanner:
       self.a_desired = min(self.a_desired, rav4_early_lead_cap)
       output_a_target = min(output_a_target, rav4_early_lead_cap)
 
-    if close_release_hold_cap is not None:
+    if caps_on and close_release_hold_cap is not None:
       self.a_desired = min(self.a_desired, close_release_hold_cap)
       output_a_target = min(output_a_target, close_release_hold_cap)
 
@@ -3125,7 +3151,7 @@ class LongitudinalPlanner:
     if lead_depart_accel_hold_active:
       output_a_target = max(output_a_target, lead_depart_accel_floor)
 
-    if low_speed_weak_lead_accel_cap is not None and not (lead_depart_accel_hold_active and lead_depart_accel_floor_reused):
+    if caps_on and low_speed_weak_lead_accel_cap is not None and not (lead_depart_accel_hold_active and lead_depart_accel_floor_reused):
       self.a_desired = min(self.a_desired, low_speed_weak_lead_accel_cap)
       output_a_target = min(output_a_target, low_speed_weak_lead_accel_cap)
 
@@ -3164,7 +3190,7 @@ class LongitudinalPlanner:
         output_accel_min,
         sm['starpilotPlan'].tFollow,
       )
-    if inside_gap_closing_cap is not None:
+    if caps_on and inside_gap_closing_cap is not None:
       self.a_desired = min(self.a_desired, inside_gap_closing_cap)
       output_a_target = min(output_a_target, inside_gap_closing_cap)
 
@@ -3182,20 +3208,21 @@ class LongitudinalPlanner:
         not getattr(sm['starpilotPlan'], 'redLight', False)
       ),
     )
-    if experimental_release_accel_target is not None:
+    if caps_on and experimental_release_accel_target is not None:
       self.a_desired = min(self.a_desired, experimental_release_accel_target)
       output_a_target = min(output_a_target, experimental_release_accel_target)
 
     if depart_release_hold_active:
       output_a_target = max(output_a_target, STANDSTILL_LEAD_CREEP_RELEASE_MIN_ACCEL)
 
-    output_a_target = self.get_vehicle_far_follow_slew_target(
-      scene_v_ego,
-      prev_output_a_target,
-      output_a_target,
-      bool(output_should_stop or vision_low_speed_stop_active),
-      panic_bypass,
-    )
+    if caps_on:
+      output_a_target = self.get_vehicle_far_follow_slew_target(
+        scene_v_ego,
+        prev_output_a_target,
+        output_a_target,
+        bool(output_should_stop or vision_low_speed_stop_active),
+        panic_bypass,
+      )
 
     far_lead_coast_allowed = (
       not experimental_mode and
@@ -3220,7 +3247,7 @@ class LongitudinalPlanner:
       far_lead_coast_floor = self.far_lead_coast_smoother.update(
         floor if floor > probe else None, prev_output_a_target, output_a_target,
       )
-      if far_lead_coast_floor is not None:
+      if caps_on and far_lead_coast_floor is not None:
         output_a_target = max(output_a_target, far_lead_coast_floor)
     else:
       # Disallowed for a safety/stop reason: drop the coast floor at once, never fade it.
