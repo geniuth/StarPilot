@@ -19,7 +19,6 @@ from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDX
 from openpilot.selfdrive.controls.lib.lead_behavior import is_radarless_matched_follow_window
 from openpilot.selfdrive.controls.lib.lead_follow_policy import apply as apply_follow_policy
 from openpilot.selfdrive.controls.lib.lead_follow_policy import is_nonurgent_duplicate_vision_follow
-from openpilot.selfdrive.controls.lib.smoothed_bound import SmoothedBound
 from openpilot.selfdrive.controls.lib.longitudinal_vehicle_tunes import uses_mpc_only_longitudinal
 from openpilot.selfdrive.controls.lib.longitudinal_vehicle_tunes import (
   get_planner_v_ego,
@@ -136,27 +135,6 @@ STANDSTILL_STOPPED_LEAD_GUARD_MAX_BRAKE = 0.26
 LEAD_DEPART_ACCEL_HOLD_TIME = 1.2
 LEAD_DEPART_ACCEL_HOLD_MAX_EGO_SPEED = 2.0
 CLOSE_LEAD_BRAKE_CAP_MAX_TTC = 25.0
-# The close-lead brake cap and the far-lead coast floor switch on/off between 20 Hz updates
-# and made the target jump 0.3-0.7 m/s^2 in 50 ms, felt as repeated brake taps (ID.4 rlogs
-# 2026-11-30). Engage/release them at a bounded rate instead; a cap of -0.8 m/s^2 or harder
-# still applies at once.
-CLOSE_LEAD_CAP_TIGHTEN_STEP = 0.12    # m/s^2 per update (2.4 m/s^3) toward more braking
-CLOSE_LEAD_CAP_RELAX_STEP = 0.08      # m/s^2 per update (1.6 m/s^3) when the cap lets go
-CLOSE_LEAD_CAP_URGENT = -0.8          # m/s^2: at or below this the cap is applied immediately
-CLOSE_LEAD_CAP_SMOOTH_MIN_LEAD_SPEED = 3.0  # m/s: slower (stopped/stopping) leads get the cap at once
-CLOSE_LEAD_CAP_SMOOTH_MIN_TTC = 5.0         # s: closer in time than this gets the cap at once
-# The non-urgent cap's demand was mostly 0.7*aLeadK, and MEB radar aLeadK swings -0.5..+1.0 every 1-2 s
-# while the lead holds its speed. Sitting on the 0.2 on-threshold, the cap braked and let go 18 times in
-# 2.5 min of 50-60 km/h following (2026-12-01, route 0000016b). That path now uses a low-pass filtered
-# lead accel and on/off hysteresis. A lead braking at least CLOSE_LEAD_CAP_HARD_LEAD_BRAKE counts unfiltered.
-CLOSE_LEAD_CAP_LEAD_ACCEL_TAU = 0.8       # s
-CLOSE_LEAD_CAP_ENGAGE_DECEL = 0.2         # m/s^2, the cap's own on-threshold
-CLOSE_LEAD_CAP_RELEASE_DECEL = 0.12       # m/s^2: once on, stay on until the demand falls below this
-CLOSE_LEAD_CAP_HARD_LEAD_BRAKE = 1.0      # m/s^2
-CLOSE_LEAD_ACCEL_RESET_DREL = 5.0         # m: a jump this large means a different lead
-CLOSE_LEAD_ACCEL_RESET_VLEAD = 3.0        # m/s
-FAR_LEAD_COAST_TIGHTEN_STEP = 0.08    # coast floor easing the brake
-FAR_LEAD_COAST_RELAX_STEP = 0.12      # coast floor going away (braking resumes)
 INSIDE_GAP_CLOSING_MIN_EGO_SPEED = 8.0
 INSIDE_GAP_CLOSING_MIN_LEAD_SPEED = 5.0
 INSIDE_GAP_CLOSING_MIN_SPEED = 0.5
@@ -620,11 +598,6 @@ class LongitudinalPlanner:
     self.v_model_error = 0.0
     self.output_a_target = 0.0
     self.output_should_stop = False
-    self.close_lead_cap_smoother = SmoothedBound(CLOSE_LEAD_CAP_TIGHTEN_STEP, CLOSE_LEAD_CAP_RELAX_STEP,
-                                                 urgent=CLOSE_LEAD_CAP_URGENT)
-    self.far_lead_coast_smoother = SmoothedBound(FAR_LEAD_COAST_TIGHTEN_STEP, FAR_LEAD_COAST_RELAX_STEP, floor=True)
-    self.close_lead_accel_state = [None, None]  # per lead slot: (filtered aLeadK, dRel, vLead)
-    self.close_lead_cap_engaged = False
     # VW MEB: no post-MPC lead caps / follow shaping (see uses_mpc_only_longitudinal)
     self.mpc_only_longitudinal = uses_mpc_only_longitudinal(CP)
     self.mpc_only_reset_ramp_t = 0.0
@@ -769,8 +742,11 @@ class LongitudinalPlanner:
     ))
     return float(np.clip(a_launch, 0.0, accel_cap))
 
-  def get_close_lead_required_decel(self, lead, v_ego, lead_brake):
-    """Braking the kinematic close-lead cap asks for, or None when not closing or TTC is too long."""
+  def get_close_lead_brake_cap(self, lead, v_ego, accel_min):
+    if lead is None or not lead.status:
+      return None
+
+    lead_brake = max(0.0, -float(lead.aLeadK))
     reaction_t = max(self.CP.longitudinalActuatorDelay, self.dt)
     closing_speed = max(0.0, v_ego - lead.vLead)
     projected_closing_speed = closing_speed + lead_brake * reaction_t
@@ -783,60 +759,11 @@ class LongitudinalPlanner:
     projected_ttc = available_gap / max(projected_closing_speed, 0.1)
     if projected_ttc > CLOSE_LEAD_BRAKE_CAP_MAX_TTC:
       return None
-    return (projected_closing_speed ** 2) / (2.0 * available_gap) + 0.7 * lead_brake
-
-  def get_close_lead_brake_cap(self, lead, v_ego, accel_min):
-    if lead is None or not lead.status:
-      return None
-
-    required_decel = self.get_close_lead_required_decel(lead, v_ego, max(0.0, -float(lead.aLeadK)))
-    if required_decel is None or required_decel < CLOSE_LEAD_CAP_ENGAGE_DECEL:
+    required_decel = (projected_closing_speed ** 2) / (2.0 * available_gap) + 0.7 * lead_brake
+    if required_decel < 0.2:
       return None
 
     return max(accel_min, -required_decel)
-
-  def update_close_lead_accel_filter(self, idx, lead):
-    """Low-pass aLeadK per lead slot; restart on a new lead (status off, or a dRel/vLead jump)."""
-    if lead is None or not lead.status:
-      self.close_lead_accel_state[idx] = None
-      return None
-    a_lead, d_rel, v_lead = float(lead.aLeadK), float(lead.dRel), float(lead.vLead)
-    prev = self.close_lead_accel_state[idx]
-    if (prev is None or abs(d_rel - prev[1]) > CLOSE_LEAD_ACCEL_RESET_DREL or
-        abs(v_lead - prev[2]) > CLOSE_LEAD_ACCEL_RESET_VLEAD):
-      filtered = a_lead
-    else:
-      alpha = self.dt / (CLOSE_LEAD_CAP_LEAD_ACCEL_TAU + self.dt)
-      filtered = prev[0] + alpha * (a_lead - prev[0])
-    self.close_lead_accel_state[idx] = (filtered, d_rel, v_lead)
-    return filtered
-
-  def update_close_lead_cap_engagement(self, demand, active):
-    """On/off hysteresis for the non-urgent close-lead cap."""
-    threshold = CLOSE_LEAD_CAP_RELEASE_DECEL if self.close_lead_cap_engaged else CLOSE_LEAD_CAP_ENGAGE_DECEL
-    self.close_lead_cap_engaged = bool(active) and demand >= threshold
-    return self.close_lead_cap_engaged
-
-  def get_nonurgent_close_lead_demand(self, idx, lead, v_ego):
-    """Braking demand for a non-urgent lead (0.0 = none), or None when the lead is urgent.
-
-    Urgent (raw cap applies at once, as before): not a lead, lead under 3 m/s, or TTC under 5 s.
-    Otherwise the lead-brake term uses the filtered aLeadK, unless the lead is braking at
-    CLOSE_LEAD_CAP_HARD_LEAD_BRAKE or harder, which counts at once.
-    """
-    lead_accel = self.update_close_lead_accel_filter(idx, lead)
-    if lead_accel is None or float(lead.vLead) < CLOSE_LEAD_CAP_SMOOTH_MIN_LEAD_SPEED:
-      return None
-    closing_speed = v_ego - float(lead.vLead)
-    ttc = float(lead.dRel) / closing_speed if closing_speed > 0.1 else math.inf
-    if ttc < CLOSE_LEAD_CAP_SMOOTH_MIN_TTC:
-      return None
-    lead_brake = max(0.0, -lead_accel)
-    raw_lead_brake = max(0.0, -float(lead.aLeadK))
-    if raw_lead_brake >= CLOSE_LEAD_CAP_HARD_LEAD_BRAKE:
-      lead_brake = max(lead_brake, raw_lead_brake)
-    required_decel = self.get_close_lead_required_decel(lead, v_ego, lead_brake)
-    return 0.0 if required_decel is None else required_decel
 
   @staticmethod
   def get_inside_gap_closing_lead_accel_cap(lead, v_ego, accel_min, t_follow):
@@ -2674,7 +2601,6 @@ class LongitudinalPlanner:
       output_a_target = min(output_a_target, approach_lift_cap)
 
     close_lead_caps = []
-    kinematic_close_lead_demands = []  # non-urgent close-lead braking demand, filtered + hysteresis below
     rav4_early_lead_caps = []
     tracked_vision_approach_caps = []
     vision_low_speed_stop_active = False
@@ -2690,19 +2616,15 @@ class LongitudinalPlanner:
         )
         if corolla_cap is not None:
           close_lead_caps.append(corolla_cap)
-      for lead_idx, lead in enumerate((self.lead_one, self.lead_two)):
+      for lead in (self.lead_one, self.lead_two):
         rav4_early_lead_cap = get_toyota_rav4_tss2_early_lead_cap(
           self.CP, lead, v_ego, output_accel_min,
         )
         if rav4_early_lead_cap is not None:
           rav4_early_lead_caps.append(rav4_early_lead_cap)
-        kinematic_demand = self.get_nonurgent_close_lead_demand(lead_idx, lead, v_ego)
-        if kinematic_demand is not None:
-          kinematic_close_lead_demands.append(kinematic_demand)
-        else:
-          cap = self.get_close_lead_brake_cap(lead, v_ego, output_accel_min)
-          if cap is not None:
-            close_lead_caps.append(cap)
+        cap = self.get_close_lead_brake_cap(lead, v_ego, output_accel_min)
+        if cap is not None:
+          close_lead_caps.append(cap)
         cap = get_honda_crv_5g_low_speed_stopped_lead_cap(
           self.CP, lead, v_ego, vision_cap_accel_min,
         )
@@ -2737,24 +2659,8 @@ class LongitudinalPlanner:
         vision_brake_cap_active = True
     else:
       self.vision_lead_approach_confirm_t = 0.0
-    # Vision stop/approach, vehicle-specific and urgent kinematic caps apply at once as before. The
-    # non-urgent kinematic close-lead cap (moving lead, TTC >= 5 s, lead not braking hard) uses the
-    # filtered demand with on/off hysteresis, and is engaged/released at a bounded rate.
-    immediate_caps = list(close_lead_caps)
-    if not lead_control_active:
-      self.close_lead_accel_state = [None, None]
-    kinematic_demand = max(kinematic_close_lead_demands, default=0.0)
-    engaged = self.update_close_lead_cap_engagement(kinematic_demand, lead_control_active)
-    kinematic_cap = max(output_accel_min, -kinematic_demand) if engaged else None
-    if kinematic_cap is not None:
-      close_lead_caps.append(kinematic_cap)
-    smoothed_kinematic_cap = self.close_lead_cap_smoother.update(
-      kinematic_cap, prev_output_a_target, output_a_target,
-    )
-    if smoothed_kinematic_cap is not None:
-      immediate_caps.append(smoothed_kinematic_cap)
-    if caps_on and immediate_caps:
-      close_lead_brake_cap = min(immediate_caps)
+    if caps_on and close_lead_caps:
+      close_lead_brake_cap = min(close_lead_caps)
       self.a_desired = min(self.a_desired, close_lead_brake_cap)
       output_a_target = min(output_a_target, close_lead_brake_cap)
 
@@ -3231,7 +3137,6 @@ class LongitudinalPlanner:
       not output_should_stop and
       not vision_low_speed_stop_active and
       not close_lead_caps and
-      not self.close_lead_cap_smoother.active and
       not panic_bypass and
       not depart_safety_veto and
       inside_gap_closing_cap is None and
@@ -3239,19 +3144,13 @@ class LongitudinalPlanner:
       not bool(getattr(sm['starpilotPlan'], 'redLight', False)) and
       not bool(getattr(sm['starpilotPlan'], 'stopSignConfirmed', False))
     )
-    if far_lead_coast_allowed:
-      # get_far_lead_coast_cap returns max(target, -FAR_LEAD_COAST_MAX_DECEL) when active,
-      # so probing with a very low target yields the floor itself (or the probe when inactive).
-      probe = -10.0
-      floor = get_far_lead_coast_cap(comfort_lead, scene_v_ego, desired_gap, probe)
-      far_lead_coast_floor = self.far_lead_coast_smoother.update(
-        floor if floor > probe else None, prev_output_a_target, output_a_target,
+    if caps_on and far_lead_coast_allowed:
+      output_a_target = get_far_lead_coast_cap(
+        comfort_lead,
+        scene_v_ego,
+        desired_gap,
+        output_a_target,
       )
-      if caps_on and far_lead_coast_floor is not None:
-        output_a_target = max(output_a_target, far_lead_coast_floor)
-    else:
-      # Disallowed for a safety/stop reason: drop the coast floor at once, never fade it.
-      self.far_lead_coast_smoother.reset()
 
     if radar_gap_settle_active:
       output_a_target = RADAR_STANDSTILL_GAP_SETTLE_ACCEL
