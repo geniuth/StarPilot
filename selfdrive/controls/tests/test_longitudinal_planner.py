@@ -4407,3 +4407,54 @@ def test_near_duplicate_lead_source_hysteresis_skips_distinct_leads():
 
   assert lead_0_bias == 0.0
   assert lead_1_bias == 0.0
+
+
+def test_mpc_only_longitudinal_is_vw_meb_only():
+  from opendbc.car.volkswagen.values import VolkswagenFlags
+  from openpilot.selfdrive.controls.lib.longitudinal_vehicle_tunes import uses_mpc_only_longitudinal
+  assert uses_mpc_only_longitudinal(SimpleNamespace(brand="volkswagen", flags=int(VolkswagenFlags.MEB.value)))
+  assert not uses_mpc_only_longitudinal(SimpleNamespace(brand="volkswagen", flags=0))
+  assert not uses_mpc_only_longitudinal(CarInterface.get_non_essential_params(CAR.HONDA_CIVIC))
+
+
+@pytest.mark.parametrize("model_version", ["v11", "v15"])
+def test_mpc_only_follows_mpc_and_still_brakes_for_untracked_close_lead(model_version):
+  v_ego = 5.0
+  CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
+
+  def run(mpc_only):
+    planner = LongitudinalPlanner(CP, init_v=v_ego)
+    planner.mpc_only_longitudinal = mpc_only
+    sm = make_sm(v_ego, desired_accel=-0.6, min_accel=-1.0, experimental_mode=False, tracking_lead=False,
+                 lead_one=make_lead(status=True, d_rel=24.0, v_lead=0.3))
+    sm["starpilotPlan"].vCruise = v_ego + 12.0
+    planner.update(sm, make_toggles(model_version))
+    return planner, sm
+
+  capped, sm = run(False)
+  cap = capped.get_close_lead_brake_cap(sm["radarState"].leadOne, v_ego, sm["starpilotPlan"].minAcceleration)
+  assert capped.output_a_target == pytest.approx(cap)
+
+  mpc_only, _ = run(True)
+  assert mpc_only.output_a_target != pytest.approx(cap)   # the cap no longer decides the output
+  assert mpc_only.output_a_target < 0.0                     # but the MPC itself brakes for the lead
+
+
+def test_mpc_only_brakes_past_comfort_floor_for_close_slow_lead():
+  # nmirror floor: a close, much slower lead is braked for beyond the ECO -0.5 comfort floor.
+  v_ego = 12.0
+  CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
+
+  def run(mpc_only):
+    planner = LongitudinalPlanner(CP, init_v=v_ego)
+    planner.mpc_only_longitudinal = mpc_only
+    outs = []
+    for _ in range(40):
+      sm = make_sm(v_ego, desired_accel=-1.0, min_accel=-0.5, experimental_mode=False, tracking_lead=True,
+                   lead_one=make_lead(status=True, d_rel=22.0, v_lead=4.0, radar=True, model_prob=1.0))
+      sm["starpilotPlan"].vCruise = v_ego + 5.0
+      planner.update(sm, make_toggles("v15"))
+      outs.append(planner.output_a_target)
+    return min(outs)
+
+  assert run(True) < -0.8
