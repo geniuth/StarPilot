@@ -26,9 +26,13 @@ from cereal import messaging
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.eon_cluster import bt_link
+from openpilot.selfdrive.eon_cluster import bev_udp
 
 CONFIG_PATH = os.getenv("NAVDY_HUD_CONFIG", "/data/navdy_hud.json")
 TELEMETRY_HZ = 10
+# Onroad loop rate while the BEV UDP feed is on: twice the 20 Hz modelV2 rate so no frame is skipped.
+BEV_LOOP_HZ = 40
+BEV_SERVICES = ("carState", "selfdriveState", "modelV2", "radarState", "starpilotCarState", "starpilotRadarState")
 IDLE_HZ = 2
 CONFIG_REFRESH_S = 5.0
 BT_RECHECK_S = 30.0
@@ -272,6 +276,15 @@ def main():
   link = None
   next_bt_check = 0.0
   send_errors = 0
+  # ID.4 BEV app feed (bev_udp). It lives here to reuse this process's carState reader.
+  bev = None
+  try:
+    bev = bev_udp.BevUdp()
+  except Exception as e:
+    cloudlog.exception(f"navdy_hud: bev udp unavailable: {e}")
+  last_model_frame = -1
+  next_navdy_send = 0.0
+  bev_errors = 0
 
   while running[0]:
     started_at = time.monotonic()
@@ -304,7 +317,8 @@ def main():
     active = config["enabled"] and onroad
     if link is not None:
       link.set_active(active)
-      if active:
+      if active and started_at >= next_navdy_send:
+        next_navdy_send = started_at + 1.0 / TELEMETRY_HZ
         try:
           link.send_packet(build_packet(sm, started_at))
           send_errors = 0
@@ -313,11 +327,27 @@ def main():
           if send_errors == 1 or send_errors % 100 == 0:
             cloudlog.exception(f"navdy_hud: packet build failed ({send_errors}): {e}")
 
-    rate = TELEMETRY_HZ if active else IDLE_HZ
+    bev_active = False
+    if bev is not None:
+      try:
+        bev_active = onroad and bev.enabled
+        bev.step(started_at, bev_active)
+        if bev_active and sm.recv_frame["modelV2"] > last_model_frame:
+          last_model_frame = sm.recv_frame["modelV2"]
+          bev.send_frame({name: sm[name] for name in BEV_SERVICES}, sm.logMonoTime["modelV2"] / 1e9, started_at)
+          bev_errors = 0
+      except Exception as e:
+        bev_errors += 1
+        if bev_errors == 1 or bev_errors % 100 == 0:
+          cloudlog.exception(f"navdy_hud: bev frame failed ({bev_errors}): {e}")
+
+    rate = BEV_LOOP_HZ if bev_active else (TELEMETRY_HZ if active else IDLE_HZ)
     time.sleep(max(0.0, 1.0 / rate - (time.monotonic() - started_at)))
 
   if link is not None:
     link.close()
+  if bev is not None:
+    bev.close()
 
 
 if __name__ == "__main__":
