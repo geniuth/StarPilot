@@ -194,6 +194,9 @@ class StarPilotEvents:
 
     self.startup_seen |= sm["starpilotSelfdriveState"].alertText1 == starpilot_toggles.startup_alert_top and sm["starpilotSelfdriveState"].alertText2 == starpilot_toggles.startup_alert_bottom
 
+    if sm["starpilotCarState"].softHoldActive:
+      self.events.add(StarPilotEventName.softHold)
+
     if sm["starpilotCarState"].trafficModeEnabled != self.previous_traffic_mode:
       if self.previous_traffic_mode:
         self.events.add(StarPilotEventName.trafficModeInactive)

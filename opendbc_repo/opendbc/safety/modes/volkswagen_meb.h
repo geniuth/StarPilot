@@ -15,6 +15,48 @@
 
 static bool volkswagen_meb_alt_crc = false;
 
+// Soft hold (ID.4, openpilot longitudinal only, opt-in via FLAG_VOLKSWAGEN_MEB_SOFT_HOLD):
+// stopped in traffic, the driver holds the brake and lets go, and openpilot keeps the car held.
+// That engagement comes from the brake pedal instead of Set/Resume, so it is allowed only on the
+// release of a brake press that lasted at least VOLKSWAGEN_MEB_SOFT_HOLD_MIN_US with the car at a
+// standstill and the ACC main switch on for the whole press.
+#define VOLKSWAGEN_MEB_SOFT_HOLD_MIN_US 600000U
+static bool volkswagen_meb_soft_hold = false;
+static bool volkswagen_meb_soft_hold_brake_prev = false;
+static bool volkswagen_meb_soft_hold_still = false;  // standstill + main switch on since the press began
+static uint32_t volkswagen_meb_soft_hold_press_ts = 0U;
+
+// Wheel speed and TSK arrive faster than Motor_14: any movement or main switch off during the press voids it.
+static void volkswagen_meb_soft_hold_check_still(void) {
+  if (volkswagen_meb_soft_hold && volkswagen_meb_soft_hold_brake_prev && (vehicle_moving || !acc_main_on)) {
+    volkswagen_meb_soft_hold_still = false;
+  }
+}
+
+static void volkswagen_meb_soft_hold_rx(bool brake) {
+  const uint32_t now = microsecond_timer_get();
+  const bool can_hold = acc_main_on && !vehicle_moving;
+  if (brake) {
+    if (!volkswagen_meb_soft_hold_brake_prev) {
+      volkswagen_meb_soft_hold_press_ts = now;
+      volkswagen_meb_soft_hold_still = can_hold;
+    } else if (!can_hold) {
+      volkswagen_meb_soft_hold_still = false;
+    } else {
+      // keep the press timing
+    }
+  } else if (volkswagen_meb_soft_hold_brake_prev) {
+    const bool long_enough = safety_get_ts_elapsed(now, volkswagen_meb_soft_hold_press_ts) >= VOLKSWAGEN_MEB_SOFT_HOLD_MIN_US;
+    if (volkswagen_meb_soft_hold_still && can_hold && long_enough) {
+      controls_allowed = true;
+    }
+    volkswagen_meb_soft_hold_still = false;
+  } else {
+    // brake not pressed and was not pressed
+  }
+  volkswagen_meb_soft_hold_brake_prev = brake;
+}
+
 #define VOLKSWAGEN_MEB_COMMON_RX_CHECKS \
   {.msg = {{MSG_LH_EPS_03, 0, 8, 100U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
   {.msg = {{MSG_MOTOR_14, 0, 8, 10U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
@@ -130,10 +172,16 @@ static safety_config volkswagen_meb_init(uint16_t param) {
 
   volkswagen_common_init();
   const uint16_t FLAG_VOLKSWAGEN_MEB_ALT_CRC = 2;
+  const uint16_t FLAG_VOLKSWAGEN_MEB_SOFT_HOLD = 4;
   volkswagen_meb_alt_crc = GET_FLAG(param, FLAG_VOLKSWAGEN_MEB_ALT_CRC);
+  volkswagen_meb_soft_hold = false;
+  volkswagen_meb_soft_hold_brake_prev = false;
+  volkswagen_meb_soft_hold_still = false;
+  volkswagen_meb_soft_hold_press_ts = 0U;
 
 #ifdef ALLOW_DEBUG
   volkswagen_longitudinal = GET_FLAG(param, FLAG_VOLKSWAGEN_LONG_CONTROL);
+  volkswagen_meb_soft_hold = volkswagen_longitudinal && GET_FLAG(param, FLAG_VOLKSWAGEN_MEB_SOFT_HOLD);
 #endif
 
   safety_config ret;
@@ -159,6 +207,7 @@ static void volkswagen_meb_rx_hook(const CANPacket_t *msg) {
       uint32_t rr = msg->data[14] | (msg->data[15] << 8);
       vehicle_moving = (fr > 0U) || (rr > 0U) || (rl > 0U) || (fl > 0U);
       UPDATE_VEHICLE_SPEED((fr + rr + rl + fl) / 4.0 * 0.0075 * KPH_TO_MS);
+      volkswagen_meb_soft_hold_check_still();
     }
 
     // Check vehicle speed with redundant source
@@ -190,6 +239,7 @@ static void volkswagen_meb_rx_hook(const CANPacket_t *msg) {
       if (!acc_main_on) {
         controls_allowed = false;
       }
+      volkswagen_meb_soft_hold_check_still();
 
       int accel_pedal_value = ((msg->data[1] >> 4) & 0x0FU) | ((msg->data[2] & 0x1FU) << 4);
       gas_pressed = accel_pedal_value > 0;
@@ -217,6 +267,9 @@ static void volkswagen_meb_rx_hook(const CANPacket_t *msg) {
 
     if (msg->addr == MSG_MOTOR_14) {
       brake_pressed = GET_BIT(msg, 28U);
+      if (volkswagen_meb_soft_hold) {
+        volkswagen_meb_soft_hold_rx(brake_pressed);
+      }
     }
   }
 }

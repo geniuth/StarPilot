@@ -11,6 +11,17 @@ class CarInterface(CarInterfaceBase):
   CarController = CarController
   RadarInterface = RadarInterface
 
+  @classmethod
+  def get_params(cls, candidate, fingerprint, car_fw, alpha_long, is_release, docs, starpilot_toggles):
+    ret = super().get_params(candidate, fingerprint, car_fw, alpha_long, is_release, docs, starpilot_toggles)
+    # Soft hold (selfdrive/car/soft_hold.py): MEB with openpilot longitudinal only. The panda flag lets the
+    # release of a held stop engage, which is the only way the engagement can pass the panda without Set/Resume.
+    if (ret.flags & VolkswagenFlags.MEB) and ret.openpilotLongitudinalControl and getattr(starpilot_toggles, "meb_soft_hold", False):
+      for config in ret.safetyConfigs:
+        if config.safetyModel == structs.CarParams.SafetyModel.volkswagenMeb:
+          config.safetyParam |= VolkswagenSafetyFlags.MEB_SOFT_HOLD.value
+    return ret
+
   @staticmethod
   def _get_params(ret: structs.CarParams, candidate: CAR, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
     ret.brand = "volkswagen"

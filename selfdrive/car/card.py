@@ -28,6 +28,7 @@ from openpilot.selfdrive.car.cruise import (
 )
 from openpilot.selfdrive.car.redneck_cruise import RedneckCruise, select_redneck_target_speed
 from openpilot.selfdrive.car.car_specific import MockCarState
+from openpilot.selfdrive.car.soft_hold import SoftHold
 from openpilot.selfdrive.navi_camera import nda_cluster_limits
 
 from openpilot.starpilot.common.favorite_slots import (
@@ -225,6 +226,8 @@ class Car:
     self.v_cruise_helper = VCruiseHelper(self.CP, self.FPCP)
     self.redneck_cruise = RedneckCruise(self.CP, self.FPCP) if self.CP.brand in ("hyundai", "subaru") and \
       self.FPCP.redneckCruiseAvailable and not self.FPCP.pcmCruiseSpeed else None
+    self.soft_hold = SoftHold(self.CP)  # VW MEB + openpilot long + MebSoftHold only
+    self._soft_hold_cancel_release = False
 
     self.is_metric = self.params.get_bool("IsMetric")
     self.safe_mode = self.params.get_bool("SafeMode")
@@ -286,6 +289,25 @@ class Car:
     if virtual_events:
       CS.buttonEvents = list(CS.buttonEvents) + virtual_events
 
+  def _update_soft_hold(self, CS: car.CarState) -> None:
+    """VW MEB soft hold (selfdrive/car/soft_hold.py): engage on a held stop's brake release, leave it on SET/-."""
+    if not self.soft_hold.available:
+      return
+    events = list(CS.buttonEvents)
+    if self._soft_hold_cancel_release:
+      events.append(structs.CarState.ButtonEvent(pressed=False, type=ButtonType.cancel))
+      self._soft_hold_cancel_release = False
+    CS.buttonEvents = events
+
+    request_enable, request_cancel = self.soft_hold.update(CS, self.sm['carControl'].enabled)
+    if request_enable:
+      CS.buttonEnable = True
+      # come back at the set speed held before the stop, as RES would
+      self.resume_prev_button = True
+    if request_cancel:
+      CS.buttonEvents = list(CS.buttonEvents) + [structs.CarState.ButtonEvent(pressed=True, type=ButtonType.cancel)]
+      self._soft_hold_cancel_release = True
+
   def _update_nda_cluster_limits(self) -> None:
     """Speed camera / road limit from the phone NDA app for ports that draw them on the car's cluster."""
     enforcement_kph = road_limit_kph = 0
@@ -315,6 +337,7 @@ class Car:
 
     self.sm.update(0)
     self._update_nda_cluster_limits()
+    self._update_soft_hold(CS)
 
     can_rcv_valid = len(can_strs) > 0
 
@@ -390,6 +413,7 @@ class Car:
       CS, FPCS, self.sm, self.starpilot_toggles, preap_authorized=preap_authorized,
       ev6_aol_authorized=getattr(self.CI.CS, 'ev6_aol_authorized', False),
     )
+    FPCS.softHoldActive = self.soft_hold.active
     return CS, RD, FPCS
 
   def state_publish(self, CS: car.CarState, RD: structs.RadarDataT | None, FPCS: custom.StarPilotCarState):

@@ -340,3 +340,110 @@ class TestVolkswagenMebGen2LongSafety(TestVolkswagenMebLongSafety):
     self.safety.set_safety_hooks(CarParams.SafetyModel.volkswagenMeb,
                                  VolkswagenSafetyFlags.LONG_CONTROL | VolkswagenSafetyFlags.MEB_ALT_CRC)
     self.safety.init_tests()
+
+
+class TestVolkswagenMebLongSoftHoldSafety(TestVolkswagenMebLongSafety):
+  """Soft hold: release of a >=0.6 s brake press at a standstill with the main switch on may engage."""
+  HOLD_US = 600_000
+
+  def setUp(self):
+    self.packer = CANPackerSafety("vw_meb_generated")
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.volkswagenMeb,
+                                 VolkswagenSafetyFlags.LONG_CONTROL | VolkswagenSafetyFlags.MEB_SOFT_HOLD)
+    self.safety.init_tests()
+    self.safety.set_timer(0)
+
+  def _stopped_main_on(self):
+    self._rx(self._tsk_status_msg(False, main_switch=True))
+    self._rx(self._speed_msg(0))
+
+  def _press_and_release(self, held_us, moving_mid_press=False, main_off_mid_press=False):
+    self.safety.set_controls_allowed(False)
+    t = 1_000_000
+    self.safety.set_timer(t)
+    self._rx(self._user_brake_msg(True))
+    if moving_mid_press:
+      self._rx(self._speed_msg(1.0))
+      self._rx(self._speed_msg(0))
+    if main_off_mid_press:
+      self._rx(self._tsk_status_msg(False, main_switch=False))
+      self._rx(self._tsk_status_msg(False, main_switch=True))
+    self.safety.set_timer(t + held_us)
+    self._rx(self._user_brake_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed(), "controls allowed while the brake is still pressed")
+    self._rx(self._user_brake_msg(False))
+    return self.safety.get_controls_allowed()
+
+  def test_soft_hold_engages_on_release_after_held_stop(self):
+    self._stopped_main_on()
+    self.assertTrue(self._press_and_release(self.HOLD_US))
+
+  def test_soft_hold_needs_the_full_hold_time(self):
+    self._stopped_main_on()
+    self.assertFalse(self._press_and_release(self.HOLD_US - 1))
+
+  def test_soft_hold_not_while_moving(self):
+    self._rx(self._tsk_status_msg(False, main_switch=True))
+    self._rx(self._speed_msg(2.0))
+    self.assertFalse(self._press_and_release(self.HOLD_US * 2))
+
+  def test_soft_hold_not_if_moving_during_press(self):
+    self._stopped_main_on()
+    self.assertFalse(self._press_and_release(self.HOLD_US * 2, moving_mid_press=True))
+
+  def test_soft_hold_not_with_main_switch_off(self):
+    self._rx(self._tsk_status_msg(False, main_switch=False))
+    self._rx(self._speed_msg(0))
+    self.assertFalse(self._press_and_release(self.HOLD_US * 2))
+
+  def test_soft_hold_not_if_main_switch_dropped_during_press(self):
+    self._stopped_main_on()
+    self.assertFalse(self._press_and_release(self.HOLD_US * 2, main_off_mid_press=True))
+
+  def test_soft_hold_only_on_the_release_edge(self):
+    self._stopped_main_on()
+    self.assertTrue(self._press_and_release(self.HOLD_US))
+    self.safety.set_controls_allowed(False)
+    for _ in range(5):
+      self._rx(self._user_brake_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_brake_press_still_disengages(self):
+    self._stopped_main_on()
+    self.safety.set_controls_allowed(True)
+    self._rx(self._user_brake_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+
+class TestVolkswagenMebLongNoSoftHoldSafety(TestVolkswagenMebLongSafety):
+  def test_brake_release_never_engages_without_the_flag(self):
+    self._rx(self._tsk_status_msg(False, main_switch=True))
+    self._rx(self._speed_msg(0))
+    self.safety.set_controls_allowed(False)
+    self.safety.set_timer(1_000_000)
+    self._rx(self._user_brake_msg(True))
+    self.safety.set_timer(3_000_000)
+    self._rx(self._user_brake_msg(True))
+    self._rx(self._user_brake_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+
+class TestVolkswagenMebStockSoftHoldFlagSafety(TestVolkswagenMebStockSafety):
+  """The soft hold flag means nothing without openpilot longitudinal."""
+  def setUp(self):
+    self.packer = CANPackerSafety("vw_meb_generated")
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.volkswagenMeb, VolkswagenSafetyFlags.MEB_SOFT_HOLD)
+    self.safety.init_tests()
+
+  def test_brake_release_never_engages_on_stock_long(self):
+    self._rx(self._tsk_status_msg(False, main_switch=True))
+    self._rx(self._speed_msg(0))
+    self.safety.set_controls_allowed(False)
+    self.safety.set_timer(1_000_000)
+    self._rx(self._user_brake_msg(True))
+    self.safety.set_timer(3_000_000)
+    self._rx(self._user_brake_msg(True))
+    self._rx(self._user_brake_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())

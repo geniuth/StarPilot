@@ -456,6 +456,22 @@ def migrate_sonata_hybrid_lkas_button_default(car_model: str, params: Params | N
   return True
 
 
+MEB_SOFT_HOLD_CONFIG = os.getenv("MEB_SOFT_HOLD_CONFIG", "/data/meb_soft_hold.json")
+
+
+def meb_soft_hold_enabled(path: str = MEB_SOFT_HOLD_CONFIG) -> bool:
+  """VW MEB soft hold (selfdrive/car/soft_hold.py), on unless the file says {"enabled": false}.
+
+  A JSON file instead of a param: this tree ships a prebuilt params library, so new keys would be unknown on
+  the device. Read when CarParams are built (it sets a panda safety flag), so a change applies on the next drive.
+  """
+  try:
+    with open(path, encoding="utf-8") as f:
+      loaded = json.load(f)
+    return bool(loaded.get("enabled", True)) if isinstance(loaded, dict) else True
+  except (OSError, ValueError):
+    return True
+
 class StarPilotVariables:
   def __init__(self):
     self.params = Params(return_defaults=True)
@@ -1358,6 +1374,7 @@ class StarPilotVariables:
       except ValueError:
         pass
     toggle.human_lane_changes = has_radar and self.get_value("HumanLaneChanges", condition=longitudinal_tuning)
+    toggle.meb_soft_hold = meb_soft_hold_enabled()
     toggle.nav_longitudinal_allowed = toggle.openpilot_longitudinal and self.get_value("NavLongitudinalAllowed", condition=longitudinal_tuning)
     # Keep lead detection sensitivity normalized even when longitudinal tuning is disabled.
     # Some branches can return raw integer defaults (e.g. 35) when condition=False.
