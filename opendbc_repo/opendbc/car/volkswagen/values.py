@@ -215,6 +215,7 @@ class WMI(StrEnum):
 class VolkswagenSafetyFlags(IntFlag):
   LONG_CONTROL = 1
   MEB_ALT_CRC = 2
+  MEB_SOFT_HOLD = 4  # openpilot long: brake release after a held stop may engage (soft hold)
 
 
 class VolkswagenFlags(IntFlag):

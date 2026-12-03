@@ -119,6 +119,9 @@ struct StarPilotCarState @0xf35cc4560bbf6ec2 {
   # Other values were seen (5/6 mostly on road edges) but are not identified. Platforms without it leave 0.
   laneLineLeftType @33 :UInt8;
   laneLineRightType @34 :UInt8;
+  # VW MEB soft hold: openpilot engaged on a brake release at a standstill and is holding the car
+  # (selfdrive/car/soft_hold.py). Cleared by RES/+, SET/-, gas, brake or disengagement.
+  softHoldActive @35 :Bool;
 }
 
 struct StarPilotDeviceState @0xda96579883444c35 {
@@ -198,6 +201,7 @@ struct StarPilotOnroadEvent @0xe344718567f9ce71 {
     teslaCCDisengaged @38;
     teslaCCNotArmed @39;
     pedalNotCalibrated @40;
+    softHold @41;
   }
 }
 
