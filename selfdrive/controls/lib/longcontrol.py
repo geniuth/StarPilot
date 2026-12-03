@@ -234,7 +234,7 @@ class LongControl:
     return min(output_accel, float(positive_cap))
 
   def update(self, active, CS, a_target, should_stop, accel_limits, starpilot_toggles, has_lead=False,
-             traffic_mode_enabled=False, profile_max_accel=0.0, pedal_override=False, leads=None, soft_hold=False):
+             traffic_mode_enabled=False, profile_max_accel=0.0, pedal_override=False, leads=None):
     """Update longitudinal control. This updates the state machine and runs a PID loop"""
     self.pid.neg_limit = accel_limits[0]
     self.pid.pos_limit = accel_limits[1]
@@ -258,16 +258,12 @@ class LongControl:
                                                        should_stop, CS.brakePressed,
                                                        CS.cruiseState.standstill, starpilot_toggles,
                                                        allow_stopping_release=allow_stopping_release)
-    # VW MEB soft hold (selfdrive/car/soft_hold.py): engaged at a stop and told to stay there until RES.
-    if active and soft_hold:
-      self.long_control_state = LongCtrlState.stopping
-
     if self.long_control_state == LongCtrlState.off:
       self.reset()
       output_accel = 0.
 
     elif self.long_control_state == LongCtrlState.stopping:
-      output_accel = starpilot_toggles.stopAccel if (active and soft_hold) else self.last_output_accel
+      output_accel = self.last_output_accel
       if output_accel > starpilot_toggles.stopAccel:
         output_accel = min(output_accel, 0.0)
         output_accel -= starpilot_toggles.stoppingDecelRate * DT_CTRL

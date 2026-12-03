@@ -1320,15 +1320,6 @@ STARPILOT_EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
     ET.PERMANENT: speed_limit_changed_alert,
   },
 
-  # VW MEB soft hold (selfdrive/car/soft_hold.py): shown while openpilot holds the car at a stop.
-  StarPilotEventName.softHold: {
-    ET.WARNING: Alert(
-      "Soft Hold",
-      "RES to go, SET to cancel",
-      StarPilotAlertStatus.starpilot, AlertSize.mid,
-      Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
-  },
-
   StarPilotEventName.trafficModeActive: {
     ET.WARNING: Alert(
       "Traffic Mode enabled",
