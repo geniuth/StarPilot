@@ -334,7 +334,9 @@ def main():
         bev.step(started_at, bev_active)
         if bev_active and sm.recv_frame["modelV2"] > last_model_frame:
           last_model_frame = sm.recv_frame["modelV2"]
-          bev.send_frame({name: sm[name] for name in BEV_SERVICES}, sm.logMonoTime["modelV2"] / 1e9, started_at)
+          bev_msgs = {name: sm[name] for name in BEV_SERVICES}
+          bev_msgs["naviData"] = sm["naviData"] if _navi_recent(sm, started_at) else None
+          bev.send_frame(bev_msgs, sm.logMonoTime["modelV2"] / 1e9, started_at)
           bev_errors = 0
       except Exception as e:
         bev_errors += 1

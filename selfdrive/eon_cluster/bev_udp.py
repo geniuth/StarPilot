@@ -17,7 +17,11 @@ Hellos from outside the Wi-Fi subnet (the LTE modem) are ignored.
 
 Settings in /data/bev_udp.json (optional): {"enabled": true, "port": 5770, "targets": []}
 
-Test without driving: python bev_udp.py --file replay.jsonl.gz [--seek 900]  (sends a recording at 20 Hz)
+Test without driving: python bev_udp.py --file replay.jsonl.gz [--seek 900] [--fake-nav]
+  (sends a recording at 20 Hz; --fake-nav adds a simulated camera, section and red light)
+
+Phone navigation (naviData from road_speed_limiter: road limit, cameras, section, traffic light, road name)
+is sent as "nav" while it is fresh.
 """
 import fcntl
 import gzip
@@ -143,7 +147,73 @@ def build_frame(msgs, t, side):
         tracks.append([-1, _r2(tr.dRel), _r2(-_f(tr.yRel)), _r2(tr.vRel)])
   f["tracks"] = tracks
   f["side"] = side
+  nav = nav_fields(msgs.get("naviData"))
+  if nav:
+    f["nav"] = nav
   return f
+
+
+SPEED_BUMP_CAM_TYPE = 22
+TS_LAMPS = (("red", "isRedLightOn", "redLightRemainTime"),
+            ("left", "isLeftLightOn", "leftLightRemainTime"),
+            ("green", "isGreenLightOn", "greenLightRemainTime"))
+
+
+def nav_fields(navi):
+  """naviData (phone navigation through road_speed_limiter) -> compact dict, or None.
+  lim road limit, hw highway, road name, cam [type, limit, dist m], bump dist m,
+  sec [limit, left dist m, avg speed, left time s], ts [lamp red|left|green, remain s, dist m]."""
+  if navi is None or not int(_f(_get(navi, "active", 0))):
+    return None
+  out = {"lim": int(_f(_get(navi, "roadLimitSpeed", 0))), "hw": int(bool(_get(navi, "isHighway", False)))}
+  road = str(_get(navi, "currentRoadName", "") or "")
+  if road:
+    out["road"] = road
+  cam_type = int(_f(_get(navi, "camType", 0)))
+  cam_limit = int(_f(_get(navi, "camLimitSpeed", 0)))
+  cam_dist = int(_f(_get(navi, "camLimitSpeedLeftDist", 0)))
+  if cam_type == SPEED_BUMP_CAM_TYPE and cam_dist > 0:
+    out["bump"] = cam_dist
+  elif cam_limit > 0 and cam_dist > 0:
+    out["cam"] = [cam_type, cam_limit, cam_dist]
+  sec_limit = int(_f(_get(navi, "sectionLimitSpeed", 0)))
+  sec_dist = int(_f(_get(navi, "sectionLeftDist", 0)))
+  if sec_limit > 0 and sec_dist > 0:
+    out["sec"] = [sec_limit, sec_dist, int(_f(_get(navi, "sectionAvgSpeed", 0))), int(_f(_get(navi, "sectionLeftTime", 0)))]
+  ts = _get(navi, "ts", None)
+  if ts is not None:
+    for lamp, on_key, remain_key in TS_LAMPS:
+      remain = int(_f(_get(ts, remain_key, 0)))
+      if bool(_get(ts, on_key, False)) and remain > 0:
+        out["ts"] = [lamp, remain, int(_f(_get(ts, "distance", 0)))]
+        break
+  return out
+
+
+class FakeNav:
+  """Test only (--fake-nav): a speed camera every ~900 m, a section, and a red light, driven by the frame speed."""
+
+  def __init__(self):
+    self.cam = 900.0
+    self.n = 0
+    self.ts = 0.0
+
+  def step(self, frame, dt):
+    v = float(frame.get("ego", {}).get("spd", 0.0))
+    self.cam -= v * dt
+    if self.cam < -30:
+      self.cam = 900.0
+      self.n += 1
+    self.ts = (self.ts + dt) % 40.0
+    nav = {"lim": 100, "hw": 1, "road": "영동 고속도로"}
+    if self.cam > 0:
+      if self.n % 2 == 0:
+        nav["cam"] = [1, 80, int(self.cam)]
+      else:
+        nav["sec"] = [80, int(self.cam) + 1500, 78, int((self.cam + 1500) / max(v, 1))]
+    if self.ts < 12:
+      nav["ts"] = ["red", int(12 - self.ts), max(0, int(110 - self.ts * 8))]
+    frame["nav"] = nav
 
 
 def encode(frame):
@@ -307,9 +377,11 @@ class BevUdp:
       self.sock = None
 
 
-def _replay(path, seek=0.0):
+def _replay(path, seek=0.0, fake_nav=False):
   """Send a recorded replay file at its own pace (test without driving)."""
   bev = BevUdp()
+  fake = FakeNav() if fake_nav else None
+  prev_t = None
   t0 = None
   start = time.monotonic()
   last_log = 0.0
@@ -328,6 +400,9 @@ def _replay(path, seek=0.0):
         if wait <= 0:
           break
         time.sleep(min(wait, 0.02))
+      if fake is not None:
+        fake.step(frame, 0.05 if prev_t is None else max(0.0, frame["t"] - prev_t))
+        prev_t = frame["t"]
       bev.send_payload(encode(frame), now)
       if now - last_log > 5:
         print(f"{rel:7.1f}s sent {bev.sent} -> {sorted(bev.targets(now))}", flush=True)
@@ -335,7 +410,9 @@ def _replay(path, seek=0.0):
 
 
 if __name__ == "__main__":
-  if len(sys.argv) >= 3 and sys.argv[1] == "--file":
-    _replay(sys.argv[2], float(sys.argv[4]) if len(sys.argv) >= 5 and sys.argv[3] == "--seek" else 0.0)
+  args = sys.argv[1:]
+  if len(args) >= 2 and args[0] == "--file":
+    seek = float(args[args.index("--seek") + 1]) if "--seek" in args else 0.0
+    _replay(args[1], seek, "--fake-nav" in args)
   else:
     print(__doc__)
