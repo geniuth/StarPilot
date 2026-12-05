@@ -110,9 +110,14 @@ def build_frame(msgs, t, side):
     "bsdL": int(bool(_get(cs, "leftBlindspot", False))), "bsdR": int(bool(_get(cs, "rightBlindspot", False))),
     "set": int(round(vc)) if 0 < vc < 250 else 0,
   }
+  sp = msgs.get("starpilotCarState")
+  aol = bool(_get(sp, "alwaysOnLateralEnabled", False)) if sp is not None else False
   if ss is not None:
-    ego["eng"] = int(bool(_get(ss, "enabled", False)))
-    ego["lat"] = int(bool(_get(ss, "active", False)))
+    enabled = bool(_get(ss, "enabled", False))
+    ego["eng"] = int(enabled)
+    ego["lon"] = int(enabled)   # VW MEB 는 openpilot 이 종방향을 맡으므로 작동 = 롱컨 작동
+    ego["lat"] = int(bool(_get(ss, "active", False)) or aol)
+  ego["aol"] = int(aol)
   f = {"t": round(t, 3), "ego": ego}
   lines = list(_get(md, "laneLines", []) or [])
   probs = list(_get(md, "laneLineProbs", []) or [])
@@ -127,7 +132,6 @@ def build_frame(msgs, t, side):
     if xs and _f(_get(lead, "prob", 0.0)) > 0.3:
       vis.append([_r2(xs[0]), _r2(list(lead.y)[0]), _r2(list(lead.v)[0]), _r2(lead.prob)])
   f["vis"] = vis
-  sp = msgs.get("starpilotCarState")
   if sp is not None:
     f["laneT"] = [int(_f(_get(sp, "laneLineLeftType", 0))), int(_f(_get(sp, "laneLineRightType", 0)))]
     f["leadK"] = [int(_f(_get(sp, "leadObjectType", 0))), _r2(_get(sp, "leadObjectDistance", 0.0))]
