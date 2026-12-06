@@ -107,6 +107,7 @@ class NaviServer:
     self.active = 0
     self.last_updated = 0.0
     self.last_updated_active = 0.0
+    self.last_real = -1e9      # last packet that carried any navigation data
     self.last_sdp = 0.0
     self.lock = threading.Lock()
     self.remote_addr = None
@@ -224,6 +225,16 @@ class NaviServer:
 
     road_limit = json_obj.get('road_limit')
     traffic_signal = json_obj.get('traffic_signal')
+
+    # nMirror2 keeps sending {"active": 0, "road_limit": {}} once a second when its Tmap hook has nothing (e.g. CarrotNavi
+    # installed instead of Tmap). The BEV app relays CarrotNavi data from the same phone, so an empty packet must not wipe
+    # real data that arrived recently; once real data stops for CONNECTION_TIMEOUT_S, empty packets apply again.
+    now = time.monotonic()
+    has_data = bool(road_limit) or bool(traffic_signal) or bool(json_obj.get('active'))
+    if has_data:
+      self.last_real = now
+    elif now - self.last_real < CONNECTION_TIMEOUT_S:
+      return False
     if isinstance(road_limit, dict) and road_limit != self.logged_road_limit:
       self.logged_road_limit = road_limit
       cloudlog.event("nda_road_limit", active=json_obj.get('active'), road_limit=road_limit)
@@ -231,7 +242,6 @@ class NaviServer:
       self.logged_traffic_signal = traffic_signal
       cloudlog.event("nda_traffic_signal", traffic_signal=traffic_signal)
 
-    now = time.monotonic()
     received = False
     with self.lock:
       if 'active' in json_obj:
