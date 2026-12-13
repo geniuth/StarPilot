@@ -119,6 +119,11 @@ class CarInterface(CarInterfaceBase):
 
     if ret.flags & VolkswagenFlags.MEB:
       ret.longitudinalActuatorDelay = 0.5
+      # MEB_Distance_01 objects are camera-fused and filtered, so they lag the car by about 0.8 s.
+      # radard aligns vEgo by this much before adding vRel; without it the lead looks slower than
+      # it is while we brake, and the plan over-brakes and then lets go (felt as a lurch).
+      # Same value as infiniteCable2 / carrot, vehicle-validated on ID.4.
+      ret.radarDelay = 0.8
       ret.longitudinalTuning.kiBP = [0., 30.]
       ret.longitudinalTuning.kiV = [0.4, 0.]
 
