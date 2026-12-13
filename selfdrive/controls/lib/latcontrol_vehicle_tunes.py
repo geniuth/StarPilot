@@ -119,6 +119,22 @@ IONIQ_6_CARS = (
 )
 
 
+def uses_low_speed_lane_clearance(CP) -> bool:
+  """VW MEB keeps clear of a lane line below 5 m/s (LaneCenteringController low-speed mode).
+
+  ID.4 (2026-11-30): in stop-and-go traffic the model did not re-centre and the car crept onto a lane
+  line over tens of seconds. The mode only steers back to a minimum line clearance, so other cars keep
+  the existing behaviour (no lane centering below 5 m/s) unless they opt in here.
+  """
+  if getattr(CP, "brand", "") != "volkswagen":
+    return False
+  try:
+    from opendbc.car.volkswagen.values import VolkswagenFlags
+  except ImportError:
+    return False
+  return bool(int(getattr(CP, "flags", 0)) & VolkswagenFlags.MEB.value)
+
+
 def is_ioniq_6_2025_model(CP) -> bool:
   """Identify the newer Ioniq 6 firmware without changing the legacy 2023 path."""
   if getattr(CP, "carFingerprint", None) not in IONIQ_6_CARS:
